@@ -18,7 +18,9 @@ func TestValidateServicesManifestValid(t *testing.T) {
 	mustWrite(t, filepath.Join(repo, "apps", "mallos", "package.json"), "{}\n")
 	mustWrite(t, filepath.Join(repo, "apps", "daedalus", "package.json"), "{}\n")
 
-	manifest := `services:
+	manifest := `integration:
+  requireFocus: true
+services:
   - name: polaris
     path: packages/polaris
     kind: package
@@ -30,6 +32,7 @@ func TestValidateServicesManifestValid(t *testing.T) {
     kind: service
     archetype: go
     owner: backend
+    integrationPreflight: node scripts/check-integration-env.js
     deploy:
       containerPort: 8080
       probes:
@@ -44,6 +47,7 @@ func TestValidateServicesManifestValid(t *testing.T) {
     kind: service
     archetype: react
     owner: frontend
+    integrationPreflight: node scripts/check-integration-env.js
     deploy:
       containerPort: 3000
       probes:
@@ -57,6 +61,7 @@ func TestValidateServicesManifestValid(t *testing.T) {
     kind: service
     archetype: react
     owner: frontend
+    integrationPreflight: node scripts/check-integration-env.js
     deploy:
       containerPort: 3001
       probes:

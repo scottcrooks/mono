@@ -8,25 +8,27 @@ import (
 )
 
 var allowedTopLevelKeys = map[string]struct{}{
-	"services":  {},
-	"local":     {},
-	"telemetry": {},
+	"services":    {},
+	"local":       {},
+	"telemetry":   {},
+	"integration": {},
 }
 
 var allowedServiceKeys = map[string]struct{}{
-	"name":        {},
-	"path":        {},
-	"description": {},
-	"kind":        {},
-	"type":        {},
-	"archetype":   {},
-	"runtime":     {},
-	"owner":       {},
-	"depends":     {},
-	"devDepends":  {},
-	"dev":         {},
-	"commands":    {},
-	"deploy":      {},
+	"name":                 {},
+	"path":                 {},
+	"description":          {},
+	"kind":                 {},
+	"type":                 {},
+	"archetype":            {},
+	"runtime":              {},
+	"owner":                {},
+	"depends":              {},
+	"devDepends":           {},
+	"dev":                  {},
+	"commands":             {},
+	"integrationPreflight": {},
+	"deploy":               {},
 }
 
 var allowedLocalKeys = map[string]struct{}{
