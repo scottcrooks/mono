@@ -1,0 +1,16 @@
+{{- include "mono-service.validate" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mono-service.fullname" . }}
+  labels:
+    {{- include "mono-service.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ .Values.containerPort }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "mono-service.labels" . | nindent 4 }}

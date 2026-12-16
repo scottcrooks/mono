@@ -164,7 +164,9 @@ func TestRegisterCommandsExpectedSet(t *testing.T) {
 	want := []string{
 		"affected",
 		"check",
+		"deploy-values",
 		"dev",
+		"dockerfile",
 		"doctor",
 		"hosts",
 		"infra",

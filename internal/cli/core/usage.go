@@ -13,6 +13,8 @@ func PrintUsage() {
 	p.Summary("  affected [--base <ref>] [--explain]  List impacted services from git changes")
 	p.Summary("  check [--base <ref>] [--all] [--no-cache] [--junit DIR] [--no-buffer] [--concurrency N]  Run pending fix/format/lint/typecheck/test for selected services")
 	p.Summary("  list                  List all services and their commands")
+	p.Summary("  dockerfile <service>  Print the configured service Dockerfile path")
+	p.Summary("  deploy-values <service> --image <ref>  Print HTTP chart values YAML")
 	p.Summary("  status [--base <ref>] Show changed/impacted services and planned check tasks")
 	p.Summary("  telemetry <subcommand> Manage shared local telemetry (see: mono telemetry --help)")
 	p.Summary("  dev [service...]      Run services with hot reload (concurrent)")
