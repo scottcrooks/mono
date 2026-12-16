@@ -1,0 +1,5 @@
+apiVersion: v2
+name: mono-service
+description: Shared HTTP service Deployment and ClusterIP Service
+type: application
+version: 0.1.0

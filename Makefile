@@ -65,3 +65,8 @@ check: fmt-check lint test build
 # This test owns a disposable kind cluster and private kubeconfig/config directories.
 test-telemetry-integration: build
 	MONO_TELEMETRY_E2E=1 MONO_TELEMETRY_BINARY=$(CURDIR)/bin/$(BINARY) $(GO) test ./internal/cli/commands/runtime -run '^TestTelemetryE2E$$' -count=1 -v -timeout=20m
+
+.PHONY: test-container-deploy
+test-container-deploy:
+	@command -v helm >/dev/null || (echo "helm is required for container deployment chart tests" >&2; exit 1)
+	$(GO) test ./internal/cli/commands/meta ./internal/cli/validation ./internal/cli -run 'Test(Dockerfile|DeployValues|RunDockerfile|RunDeployValues|ContainerDeployHelmWorkflow)' -count=1 -v

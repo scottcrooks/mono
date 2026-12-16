@@ -1,0 +1,10 @@
+service:
+  name: ""
+image: ""
+containerPort: 8080
+probes:
+  readiness: {path: /ready, port: 8080}
+  liveness: {path: /health, port: 8080}
+resources:
+  requests: {}
+  limits: {}

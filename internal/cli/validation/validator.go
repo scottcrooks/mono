@@ -233,6 +233,49 @@ func ValidateServicesManifest(path string) (Report, error) {
 	return report, nil
 }
 
+// ValidateSelectedDeploy applies the existing schema and deploy rules to one
+// named service, without making unrelated services part of a deploy-values lookup.
+func ValidateSelectedDeploy(path, name string) (Report, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Report{}, fmt.Errorf("read manifest: %w", err)
+	}
+	root, err := parseYAML(data)
+	if err != nil {
+		return Report{}, err
+	}
+	var m manifest
+	if err := yaml.Unmarshal(data, &m); err != nil {
+		return Report{}, err
+	}
+	idx := -1
+	for i, svc := range m.Services {
+		if svc.Name == name {
+			if idx >= 0 {
+				return Report{}, fmt.Errorf("service %q is duplicated", name)
+			}
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return Report{}, fmt.Errorf("unknown service %q", name)
+	}
+	r := Report{}
+	info := validateSchema(root, &r)
+	selected := m.Services[idx]
+	selectedInfo := map[int]serviceNodeInfo{0: info[idx]}
+	validateDeployRules([]manifestService{selected}, selectedInfo, &r)
+	_, servicesNode, ok := mappingLookup(root, "services")
+	if ok && servicesNode.Kind == yaml.SequenceNode && idx < len(servicesNode.Content) {
+		_, deployNode, has := mappingLookup(servicesNode.Content[idx], "deploy")
+		if has {
+			validateDeployNestedKeys(deployNode, fmt.Sprintf("services[%d].deploy", idx), &r)
+		}
+	}
+	r.sort()
+	return r, nil
+}
+
 func extractYAMLParseLine(err error) int {
 	if err == nil {
 		return 0
