@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -139,22 +138,15 @@ func (c *doctorCommand) Run(_ []string) error {
 	}
 	p.Blank()
 
-	// Install Go tools from go.mod
-	p.StepStart("doctor", "Checking Go tools from go.mod...")
+	// Prepare and install Go tools declared in go.mod
+	p.StepStart("doctor", "Checking declared Go tools from go.mod...")
 	if !fileExists("go.mod") {
-		p.StepWarn("doctor", "go.mod not found; skipping Go tool installation")
+		p.StepWarn("doctor", "go.mod not found; skipping Go tool checks")
 	} else if !goInstalled {
-		p.StepWarn("doctor", "Go is unavailable; skipping Go tool installation")
+		p.StepWarn("doctor", "Go is unavailable; skipping Go tool checks")
 	} else {
-		installed, err := installGoTools()
-		if err != nil {
-			p.StepErr("doctor", fmt.Sprintf("Failed to install Go tools: %v", err))
-			recordFailure(fmt.Sprintf("Go tool installation failed: %v", err), err)
-		}
-		if err == nil && installed == 0 {
-			p.StepOK("doctor", "Go tools already installed")
-		} else if err == nil {
-			p.StepOK("doctor", fmt.Sprintf("Installed %d missing Go tool(s)", installed))
+		for _, failure := range checkGoTools(p, os.Stderr).failures {
+			recordFailure(failure, nil)
 		}
 	}
 	p.Blank()
@@ -245,6 +237,11 @@ func (c *doctorCommand) Run(_ []string) error {
 		p.Blank()
 	}
 
+	return finishDoctor(p, failures)
+}
+
+// finishDoctor prints the failure summary, or the ready message when there are none.
+func finishDoctor(p output.Printer, failures []doctorFailure) error {
 	if len(failures) > 0 {
 		p.StepErr("doctor", fmt.Sprintf("Completed with %d failure(s)", len(failures)))
 		p.Summary("  Failures:")
@@ -268,126 +265,6 @@ func checkCommand(name string, args ...string) error {
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	return cmd.Run()
-}
-
-// installGoTools reads go.mod and installs only missing tools from the tool directive.
-func installGoTools() (int, error) {
-	p := output.DefaultPrinter()
-	tools, err := parseGoModTools()
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse go.mod: %w", err)
-	}
-	if len(tools) == 0 {
-		p.Summary("  No Go tools declared in go.mod")
-		return 0, nil
-	}
-
-	missing := missingGoTools(tools)
-	if len(missing) == 0 {
-		p.Summary("  All declared Go tools are already available")
-		return 0, nil
-	}
-
-	installed := 0
-	for _, tool := range missing {
-		p.Summary(fmt.Sprintf("  Installing missing tool %s...", tool))
-		//nolint:gosec // G204: tool paths are from go.mod, trusted input
-		cmd := core.CommandWithDefaultCI("go", "install", tool)
-		cmd.Env = core.WithDefaultCI(cmd.Environ())
-		cmd.Stdout = nil // Suppress output unless there's an error
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			// Don't fail on individual tool errors, just report and continue
-			p.StepWarn("doctor", fmt.Sprintf("failed to install %s", tool))
-			continue
-		}
-		installed++
-	}
-
-	return installed, nil
-}
-
-// parseGoModTools extracts tool directives from go.mod
-func parseGoModTools() ([]string, error) {
-	file, err := os.Open("go.mod")
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err := file.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to close go.mod: %v\n", err)
-		}
-	}()
-
-	var tools []string
-	scanner := bufio.NewScanner(file)
-	inToolBlock := false
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		trimmed := strings.TrimSpace(line)
-
-		// Start of tool block
-		if strings.HasPrefix(trimmed, "tool (") {
-			inToolBlock = true
-			continue
-		}
-
-		// End of tool block
-		if inToolBlock && trimmed == ")" {
-			break
-		}
-
-		// Inside tool block - extract tool path
-		if inToolBlock && trimmed != "" {
-			if strings.HasPrefix(trimmed, "//") {
-				continue
-			}
-			fields := strings.Fields(trimmed)
-			if len(fields) == 0 {
-				continue
-			}
-			tools = append(tools, fields[0])
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-
-	return tools, nil
-}
-
-func missingGoTools(tools []string) []string {
-	var missing []string
-	for _, tool := range tools {
-		if !isGoToolAvailable(tool) {
-			missing = append(missing, tool)
-		}
-	}
-	return missing
-}
-
-func isGoToolAvailable(tool string) bool {
-	name := toolBinaryName(tool)
-	cmd := core.CommandWithDefaultCI("go", "tool", name, "-h")
-	output, err := cmd.CombinedOutput()
-	if err == nil {
-		return true
-	}
-
-	combined := string(output)
-	return !strings.Contains(combined, fmt.Sprintf(`no such tool "%s"`, name))
-}
-
-func toolBinaryName(toolPath string) string {
-	trimmed := strings.TrimSpace(toolPath)
-	if trimmed == "" {
-		return ""
-	}
-
-	parts := strings.Split(trimmed, "/")
-	return parts[len(parts)-1]
 }
 
 // checkGoFixSupport verifies go fix can execute its underlying toolchain command.

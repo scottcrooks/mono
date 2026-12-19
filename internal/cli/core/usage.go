@@ -18,7 +18,7 @@ func PrintUsage() {
 	p.Summary("  status [--base <ref>] Show changed/impacted services and planned check tasks")
 	p.Summary("  telemetry <subcommand> Manage shared local telemetry (see: mono telemetry --help)")
 	p.Summary("  dev [service...]      Run services with hot reload (concurrent)")
-	p.Summary("  doctor                Check environment and validate services manifest policy")
+	p.Summary("  doctor                Check environment, prepare declared Go tools and validate services manifest policy")
 	p.Summary("  hosts <subcommand>    Manage local hosts entries (see: mono hosts)")
 	p.Summary("  infra <subcommand>    Manage local infrastructure (see: mono infra)")
 	p.Summary("  metadata              Show generated metadata overview")
