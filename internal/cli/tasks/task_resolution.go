@@ -20,13 +20,15 @@ type TaskRequest struct {
 }
 
 type ResolvedTaskNode struct {
-	Node          TaskNode
-	Service       Service
-	Command       string
-	CommandArgs   []string
-	Environment   []string
-	AffectedFiles []string
-	SkipReason    string
+	Node            TaskNode
+	Service         Service
+	Command         string
+	CommandArgs     []string
+	Environment     []string
+	AffectedFiles   []string
+	SkipReason      string
+	Override        bool
+	InvocationError string
 }
 
 type TaskResolution struct {
@@ -50,7 +52,20 @@ func resolveTaskRequest(cfg *Config, req TaskRequest) (*TaskResolution, error) {
 			Node:    TaskNode{Service: svc.Name, Task: req.Task},
 			Service: svc,
 		}
-		if cmd, ok, reason := TaskCommandForServiceWithOptions(svc, req.Task, req.Integration); ok {
+		if override, exists := svc.Overrides[string(req.Task)]; exists && !req.Integration {
+			node.Override = true
+			argv := append([]string(nil), override.Command...)
+			resolved, resolveErr := resolveTaskOverride(svc.Path, argv)
+			if resolveErr != nil {
+				node.InvocationError = resolveErr.Error()
+			} else {
+				node.Command = resolved[0]
+				node.CommandArgs = resolved[1:]
+			}
+			if req.Task == TaskFormat && req.FileTargets != nil && len(formatTargetsForService(svc, req.FileTargets[svc.Name])) == 0 {
+				node.SkipReason = "no changed files"
+			}
+		} else if cmd, ok, reason := TaskCommandForServiceWithOptions(svc, req.Task, req.Integration); ok {
 			node.Command = cmd
 			if req.Task == TaskFormat && req.FileTargets != nil {
 				files := formatTargetsForService(svc, req.FileTargets[svc.Name])

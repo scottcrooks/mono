@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -231,6 +232,12 @@ func (e taskExecutor) execute(ctx context.Context, graph *taskGraph, opts TaskRu
 		preFailed := false
 		for _, resolved := range ready {
 			node := resolved.Node
+			if resolved.InvocationError != "" {
+				preBatch = append(preBatch, TaskRunResult{Node: node, Status: TaskStatusFailed, Err: fmt.Errorf("[%s] %s", node, resolved.InvocationError)})
+				preFailed = true
+				delete(remaining, node)
+				continue
+			}
 			cmdString := commandForExecution(resolved.Service, node, resolved.Command, resolved.AffectedFiles, opts)
 			commandArgs := append([]string(nil), resolved.CommandArgs...)
 			var childEnv []string
@@ -249,8 +256,13 @@ func (e taskExecutor) execute(ctx context.Context, graph *taskGraph, opts TaskRu
 					delete(remaining, node)
 					continue
 				}
-				commandArgs = pythonPhaseArgs(node.Task, member.Project.Name, resolved.AffectedFiles)
+				if !resolved.Override {
+					commandArgs = pythonPhaseArgs(node.Task, member.Project.Name, resolved.AffectedFiles)
+				}
 				childEnv = pythonworkspace.ChildEnvironment(os.Environ(), opts.PythonPrepared.Workspace.RootDir)
+			}
+			if resolved.Override && filepath.Base(resolved.Command) == "make" {
+				childEnv = withoutMakeEnvironment(childEnv)
 			}
 			if opts.Integration && node.Task == TaskTest {
 				if len(resolved.Environment) > 0 {
@@ -276,7 +288,7 @@ func (e taskExecutor) execute(ctx context.Context, graph *taskGraph, opts TaskRu
 				}
 			}
 			baseKey := ""
-			if taskUsesCache(node.Task) {
+			if taskUsesCache(node.Task) && !resolved.Override {
 				var err error
 				if resolved.Service.Archetype == "python" {
 					baseKey, pythonSourceDigest, err = buildPythonTaskCacheKey(resolved.Service, node.Task, append([]string{"uv"}, commandArgs...), childEnv, opts.PythonPrepared.Workspace, opts.PythonPrepared.Runtime)
@@ -420,7 +432,7 @@ func (e taskExecutor) runNode(ctx context.Context, task readyTask, opts TaskRunO
 		}
 	}
 	focused := opts.Integration && (len(opts.Packages) > 0 || opts.Run != "")
-	usesCache := taskUsesCache(node.Task) && !focused
+	usesCache := taskUsesCache(node.Task) && !focused && !task.resolved.Override
 	cacheKey := task.cacheKey
 	if usesCache {
 		entry, hit, err := e.cache.load(cacheKey)
@@ -436,6 +448,8 @@ func (e taskExecutor) runNode(ctx context.Context, task readyTask, opts TaskRunO
 		}
 	}
 
+	argv := executionArgv(task.resolved.Service, node, cmdString, task.args, opts)
+	printer.StepStart(node.String(), fmt.Sprintf("command %s cwd %s", displayArgv(argv), task.resolved.Service.Path))
 	if err := runTaskCommandWithArgs(ctx, printer, task.resolved.Service, node, cmdString, task.args, stdoutWriter, stderrWriter, opts, task.env); err != nil {
 		e.replayTaskTranscript(stdoutCapture, stderrCapture, opts.Progress)
 		return TaskRunResult{Node: node, Status: TaskStatusFailed, Err: err}
@@ -465,6 +479,14 @@ func (e taskExecutor) runNode(ctx context.Context, task readyTask, opts TaskRunO
 	}
 
 	return TaskRunResult{Node: node, Status: TaskStatusSucceeded}
+}
+
+func displayArgv(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, arg := range argv {
+		quoted[i] = fmt.Sprintf("%q", arg)
+	}
+	return strings.Join(quoted, " ")
 }
 
 func pythonMemberForService(ws *pythonworkspace.Workspace, name string) (pythonworkspace.Member, bool) {
@@ -553,6 +575,31 @@ func taskUsesCache(task TaskName) bool {
 	return task != TaskAudit
 }
 
+func withoutMakeEnvironment(env []string) []string {
+	if env == nil {
+		env = core.WithDefaultCI(os.Environ())
+	}
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == "MAKEFILES" || key == "MAKEFLAGS" || key == "MFLAGS" {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func executionArgv(svc Service, node TaskNode, cmdString string, extraArgs []string, opts TaskRunOptions) []string {
+	if override, ok := svc.Overrides[string(node.Task)]; ok && len(override.Command) > 0 && !opts.Integration {
+		// Command and args already contain the bound argv from the prepared node.
+		// Never re-resolve a managed runner here: a disappearing recipe must not
+		// fall back to the runner's ancestor search.
+		return append([]string{cmdString}, extraArgs...)
+	}
+	return append(strings.Fields(cmdString), extraArgs...)
+}
+
 func continueOnFailure(task TaskName) bool {
 	return task == TaskAudit
 }
@@ -618,8 +665,16 @@ func runTaskCommandWithArgs(ctx context.Context, printer output.Printer, svc Ser
 		return err
 	}
 
-	parts := append(strings.Fields(cmdString), extraArgs...)
-	cmd, err := commandFromParts(ctx, parts)
+	parts := executionArgv(svc, node, cmdString, extraArgs, opts)
+	var cmd *exec.Cmd
+	if override, ok := svc.Overrides[string(node.Task)]; ok && len(override.Command) > 0 && !opts.Integration {
+		if len(parts) == 0 {
+			return fmt.Errorf("[%s] empty override command", node)
+		}
+		cmd = exec.CommandContext(ctx, parts[0], parts[1:]...)
+	} else {
+		cmd, err = commandFromParts(ctx, parts)
+	}
 	if err != nil {
 		return fmt.Errorf("[%s] %w", node, err)
 	}
