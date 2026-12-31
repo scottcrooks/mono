@@ -9,6 +9,35 @@ import (
 
 func TestStatusCommand(t *testing.T) {
 	repo := initImpactRepoWithFeatureChange(t)
+	writeFile(t, repo, "services.yaml", `services:
+  - name: lib
+    path: libs/lib
+    kind: package
+    archetype: go
+  - name: api
+    path: apps/api
+    kind: service
+    archetype: go
+    depends: [lib]
+    overrides:
+      lint:
+        command: [just, lint]
+      format:
+        command: [just, format]
+  - name: web
+    path: apps/web
+    kind: service
+    archetype: go
+    depends: [api]
+`)
+	bin := t.TempDir()
+	sentinel := filepath.Join(t.TempDir(), "just.log")
+	writeFile(t, bin, "just", "#!/bin/sh\necho launched >> \"$JUST_LOG\"\nexit 99\n")
+	if err := os.Chmod(filepath.Join(bin, "just"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("JUST_LOG", sentinel)
 	withWorkingDir(t, repo)
 
 	stdout := captureStdout(t, func() {
@@ -25,13 +54,19 @@ func TestStatusCommand(t *testing.T) {
 		"  - lib",
 		"  - web",
 		"Planned check tasks:",
-		"  - api: run [fix, format, lint, typecheck, test], skip [none]",
+		"  - api: run [fix, lint, typecheck, test], skip [format]",
+		"fix (archetype default): \"go\" \"fix\" \"./...\" (cwd apps/api)",
+		"lint (override): error: no app-local just entry point",
+		"format (override):  (cwd apps/api; skipped: no changed files)",
 		"  - lib: run [fix, format, lint, test], skip [typecheck]",
 	}
 	for _, snippet := range requiredSnippets {
 		if !strings.Contains(stdout, snippet) {
 			t.Fatalf("expected %q in output, got %q", snippet, stdout)
 		}
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("status launched just: %v", err)
 	}
 }
 
@@ -85,6 +120,9 @@ func TestStatusPythonSharedInputsRemainReadOnly(t *testing.T) {
     path: libs/py-common
     kind: package
     archetype: python
+    overrides:
+      format:
+        command: [sh, ./format.sh]
 `)
 	bin := t.TempDir()
 	uvLog := filepath.Join(t.TempDir(), "uv.log")
@@ -101,9 +139,15 @@ func TestStatusPythonSharedInputsRemainReadOnly(t *testing.T) {
 		}
 	})
 	for _, service := range []string{"py-api", "py-common"} {
-		if !strings.Contains(stdout, "  - "+service+": run [fix, format, lint, typecheck, test]") {
+		if !strings.Contains(stdout, "  - "+service+": run [fix, lint, typecheck, test], skip [format]") {
 			t.Fatalf("status did not preview %s: %s", service, stdout)
 		}
+	}
+	if !strings.Contains(stdout, `lint (archetype default): "uv" "run" "--project" "." "--no-sync" "--package" "api" "python" "-m" "ruff" "check" "." (cwd apps/py-api)`) {
+		t.Fatalf("status did not show read-only effective Python argv: %s", stdout)
+	}
+	if !strings.Contains(stdout, "py-common: run [fix, lint, typecheck, test], skip [format]") || !strings.Contains(stdout, `format (override): "sh" "./format.sh" (cwd libs/py-common; skipped: no changed files)`) {
+		t.Fatalf("status did not mirror app-specific format target skipping: %s", stdout)
 	}
 	if _, err := os.Stat(uvLog); !os.IsNotExist(err) {
 		t.Fatalf("status invoked uv: %v", err)

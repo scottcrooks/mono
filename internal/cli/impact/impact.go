@@ -19,9 +19,11 @@ type ImpactReport struct {
 }
 
 type CheckTaskPreview struct {
-	Service string
-	Present []string
-	Missing []string
+	Service     string
+	Present     []string
+	Missing     []string
+	Skipped     []string
+	Invocations []tasks.TaskInvocation
 }
 
 type CheckTaskPhase struct {
@@ -351,9 +353,14 @@ func BuildCheckTaskPreviewWithFileTargets(cfg *Config, impacted []string, filesB
 		}
 		for _, cmd := range required {
 			task := TaskName(cmd)
-			_, supported, _ := tasks.TaskCommandForService(*svc, task)
+			invocation := tasks.ResolveTaskInvocationWithFileTargets(*svc, task, false, filesByService[name], useFileTargets)
+			supported := invocation.Supported
 			if supported {
 				row.Present = append(row.Present, cmd)
+				if invocation.SkipReason != "" {
+					row.Skipped = append(row.Skipped, cmd)
+				}
+				row.Invocations = append(row.Invocations, invocation)
 			} else {
 				row.Missing = append(row.Missing, cmd)
 			}

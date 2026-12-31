@@ -33,3 +33,7 @@ func buildImpactReport(cfg *core.Config, baseRef string, explain bool) (*impact.
 func buildCheckTaskPreview(cfg *core.Config, impacted []string) []impact.CheckTaskPreview {
 	return impact.BuildCheckTaskPreview(cfg, impacted)
 }
+
+func buildCheckTaskPreviewWithFileTargets(cfg *core.Config, impacted []string, files map[string][]string) []impact.CheckTaskPreview {
+	return impact.BuildCheckTaskPreviewWithFileTargets(cfg, impacted, files, true)
+}
