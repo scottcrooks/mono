@@ -90,7 +90,7 @@ func Prepare(ctx context.Context, ws *Workspace) (*Prepared, error) {
 }
 
 // PrepareWithUVVersion performs locked setup after the caller has already
-// checked uv, allowing Doctor to make one unconditional availability check.
+// checked uv, allowing Doctor to reuse the version from its required-family probe.
 func PrepareWithUVVersion(ctx context.Context, ws *Workspace, uvVersion string) (*Prepared, error) {
 	if ws == nil {
 		return nil, fmt.Errorf("Python workspace is nil")

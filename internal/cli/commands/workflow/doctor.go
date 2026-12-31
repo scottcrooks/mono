@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -37,7 +38,7 @@ func (c *doctorCommand) Run(_ []string) error {
 	p.Section("Checking development environment...")
 	p.Blank()
 
-	shouldValidateManifest := fileExists("services.yaml")
+	cfg, manifestPresent, manifestErr := loadDoctorConfig("services.yaml")
 	failures := make([]doctorFailure, 0)
 	recordFailure := func(message string, err error) {
 		exitCode := core.ExitCodeGeneric
@@ -50,96 +51,102 @@ func (c *doctorCommand) Run(_ []string) error {
 		})
 	}
 
-	// uv is an unconditional prerequisite, including repositories without a
-	// services manifest or configured Python members.
-	uvVersion, uvErr := doctorUVVersion()
-	p.Summary("uv:")
-	if uvErr != nil {
-		p.StepErr("doctor", "uv is NOT installed or usable")
-		p.Summary("  Install from: https://docs.astral.sh/uv/getting-started/installation/")
-		recordFailure(fmt.Sprintf("uv is not installed or usable: %v", uvErr), uvErr)
-	} else {
-		p.Summary(uvVersion)
-		p.StepOK("doctor", "uv is installed")
-	}
-	p.Blank()
-
-	var pythonConfig *core.Config
-
-	// Check Go
-	goInstalled := false
-	p.Summary("Go (1.25.7+):")
-	if err := checkCommand("go", "version"); err != nil {
-		p.StepErr("doctor", "Go is NOT installed")
-		p.Summary("  Install from: https://go.dev/dl/")
-		recordFailure("Go is not installed", err)
-	} else {
-		goInstalled = true
-		cmd := core.CommandWithDefaultCI("go", "version")
-		if output, err := cmd.Output(); err == nil {
-			p.Summary(strings.TrimSpace(string(output)))
-			p.StepOK("doctor", "Go is installed")
+	if manifestErr != nil {
+		p.StepErr("doctor", fmt.Sprintf("Failed to load services config: %v", manifestErr))
+		recordFailure(fmt.Sprintf("services config load failed: %v", manifestErr), manifestErr)
+		cfg = nil
+	} else if manifestPresent {
+		if err := validateManifestForDoctor("services.yaml", os.Stdout); err != nil {
+			recordFailure(err.Error(), err)
+			cfg = nil
+		} else {
+			p.StepStart("doctor", "Verifying mono tool...")
+			core.ListServices(cfg, tasks.AvailableTasksForService)
 		}
 	}
-	p.Blank()
+	goRequired, nodeRequired, pythonRequired := declaredDoctorFamilies(cfg)
+	goInstalled := false
+	if goRequired {
+		goInstalled = checkDoctorGo(p, recordFailure)
+		if goInstalled && fileExists("go.mod") {
+			p.StepStart("doctor", "Checking declared Go tools from go.mod...")
+			for _, failure := range checkGoTools(p, os.Stderr).failures {
+				recordFailure(failure, nil)
+			}
+			p.Blank()
+		}
+	}
 
-	// Check go fix support (required by verification workflow)
-	if goInstalled {
-		p.Summary("go fix support:")
-		if err := checkGoFixSupport(); err != nil {
-			p.StepErr("doctor", "go fix is NOT available")
-			p.Summary(fmt.Sprintf("  %v", err))
-			printGoToolchainDiagnostics()
-			p.Summary("  Reinstall/upgrade Go from: https://go.dev/dl/")
-			recordFailure("go fix is not available", err)
+	nodeDependenciesReady := false
+	if nodeRequired {
+		nodeInstalled := checkDoctorNode(p, recordFailure)
+		pnpmInstalled := false
+		if nodeInstalled {
+			pnpmInstalled = checkDoctorPNPM(p, recordFailure)
+		}
+		nodeDependenciesReady = nodeInstalled && pnpmInstalled
+		if fileExists("package.json") && nodeInstalled && pnpmInstalled {
+			p.StepStart("doctor", "Installing pnpm dependencies...")
+			cmd := core.CommandWithDefaultCI("pnpm", "install", "--frozen-lockfile")
+			cmd.Env = core.WithDefaultCI(cmd.Environ())
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			if err := cmd.Run(); err != nil {
+				p.StepErr("doctor", fmt.Sprintf("Failed to install pnpm dependencies: %v", err))
+				recordFailure(fmt.Sprintf("pnpm dependency installation failed: %v", err), err)
+			} else {
+				p.StepOK("doctor", "pnpm dependencies installed")
+			}
+		}
+		p.StepStart("doctor", "Ensuring service task defaults...")
+		updated, err := ensureServiceTaskDefaults(cfg)
+		if err != nil {
+			p.StepErr("doctor", fmt.Sprintf("Failed to ensure service task defaults: %v", err))
+			recordFailure(fmt.Sprintf("service task defaults failed: %v", err), err)
+		} else if len(updated) == 0 {
+			p.StepOK("doctor", "Service task defaults are configured")
 		} else {
-			p.Summary("available")
-			p.StepOK("doctor", "go fix is available")
+			sort.Strings(updated)
+			for _, svc := range updated {
+				p.Summary(fmt.Sprintf("  Updated service task defaults for %s", svc))
+			}
+			p.StepOK("doctor", fmt.Sprintf("Configured service task defaults for %d service(s)", len(updated)))
 		}
 		p.Blank()
 	}
 
-	// Check Node.js
-	p.Summary("Node.js (22.x+):")
-	if err := checkCommand("node", "--version"); err != nil {
-		p.StepErr("doctor", "Node.js is NOT installed")
-		p.Summary("  Install from: https://nodejs.org/ or use nvm")
-		recordFailure("Node.js is not installed", err)
-	} else {
-		cmd := core.CommandWithDefaultCI("node", "--version")
-		if output, err := cmd.Output(); err == nil {
-			p.Summary(strings.TrimSpace(string(output)))
-			p.StepOK("doctor", "Node.js is installed")
+	for _, family := range []string{"go", "node"} {
+		familyCfg := doctorFamilyConfig(cfg, family)
+		if len(familyCfg.Services) == 0 || (family == "go" && !goInstalled) || (family == "node" && !nodeDependenciesReady) {
+			continue
 		}
-	}
-	p.Blank()
-
-	// Check pnpm (auto-install if missing)
-	pnpmInstalled := false
-	p.Summary("pnpm (10.x+):")
-	if err := checkCommand("pnpm", "--version"); err != nil {
-		p.StepErr("doctor", "pnpm is NOT installed")
-		p.StepStart("doctor", "Installing pnpm...")
-		installCmd := core.CommandWithDefaultCI("npm", "install", "-g", "pnpm")
-		installCmd.Env = core.WithDefaultCI(installCmd.Environ())
-		installCmd.Stdout = os.Stdout
-		installCmd.Stderr = os.Stderr
-		if err := installCmd.Run(); err != nil {
-			p.StepErr("doctor", "Failed to install pnpm")
-			recordFailure("pnpm installation failed", err)
+		installed, err := installServiceDependencies(familyCfg)
+		if err != nil {
+			p.StepErr("doctor", fmt.Sprintf("Failed to install %s service dependencies: %v", family, err))
+			recordFailure(fmt.Sprintf("%s service dependency installation failed: %v", family, err), err)
 		} else {
-			pnpmInstalled = true
-			p.StepOK("doctor", "pnpm installed successfully")
-		}
-	} else {
-		pnpmInstalled = true
-		cmd := core.CommandWithDefaultCI("pnpm", "--version")
-		if output, err := cmd.Output(); err == nil {
-			p.Summary(strings.TrimSpace(string(output)))
-			p.StepOK("doctor", "pnpm is installed")
+			sort.Strings(installed)
+			for _, svc := range installed {
+				p.Summary(fmt.Sprintf("  Installed service dependencies for %s", svc))
+			}
 		}
 	}
-	p.Blank()
+
+	uvVersion, uvErr := "", error(nil)
+	if pythonRequired {
+		p.Summary("uv:")
+		uvVersion, uvErr = doctorUVVersion()
+		if uvErr != nil {
+			p.StepErr("doctor", "uv is NOT installed or usable")
+			p.Summary("  Install from: https://docs.astral.sh/uv/getting-started/installation/")
+			recordFailure(fmt.Sprintf("uv is not installed or usable: %v", uvErr), uvErr)
+		} else {
+			p.Summary(uvVersion)
+			p.StepOK("doctor", "uv is installed")
+		}
+		p.Blank()
+		failures = append(failures, checkDoctorPythonReadiness(p, cfg, uvVersion, uvErr)...)
+	}
 
 	// Check kubectl (optional - only needed for mono infra)
 	p.Summary("kubectl (optional):")
@@ -157,99 +164,6 @@ func (c *doctorCommand) Run(_ []string) error {
 	}
 	p.Blank()
 
-	// Prepare and install Go tools declared in go.mod
-	p.StepStart("doctor", "Checking declared Go tools from go.mod...")
-	if !fileExists("go.mod") {
-		p.StepWarn("doctor", "go.mod not found; skipping Go tool checks")
-	} else if !goInstalled {
-		p.StepWarn("doctor", "Go is unavailable; skipping Go tool checks")
-	} else {
-		for _, failure := range checkGoTools(p, os.Stderr).failures {
-			recordFailure(failure, nil)
-		}
-	}
-	p.Blank()
-
-	// Install pnpm dependencies
-	p.StepStart("doctor", "Installing pnpm dependencies...")
-	if !fileExists("package.json") {
-		p.StepWarn("doctor", "package.json not found; skipping pnpm install")
-	} else if !pnpmInstalled {
-		p.StepWarn("doctor", "pnpm is unavailable; skipping pnpm install")
-	} else {
-		pnpmCmd := core.CommandWithDefaultCI("pnpm", "install", "--frozen-lockfile")
-		pnpmCmd.Env = core.WithDefaultCI(pnpmCmd.Environ())
-		pnpmCmd.Stdout = os.Stdout
-		pnpmCmd.Stderr = os.Stderr
-		if err := pnpmCmd.Run(); err != nil {
-			p.StepErr("doctor", fmt.Sprintf("Failed to install pnpm dependencies: %v", err))
-			recordFailure(fmt.Sprintf("pnpm dependency installation failed: %v", err), err)
-		} else {
-			p.StepOK("doctor", "pnpm dependencies installed")
-		}
-	}
-	p.Blank()
-
-	// Verify mono tool
-	p.StepStart("doctor", "Verifying mono tool...")
-	if !shouldValidateManifest {
-		p.StepWarn("doctor", "services.yaml not found; skipping service verification")
-	} else {
-		cfg, err := core.LoadConfig()
-		if err != nil {
-			p.StepErr("doctor", fmt.Sprintf("Failed to load services config: %v", err))
-			recordFailure(fmt.Sprintf("services config load failed: %v", err), err)
-		} else {
-			pythonConfig = cfg
-			if err := listServices(); err != nil {
-				p.StepErr("doctor", fmt.Sprintf("Failed to list services: %v", err))
-				recordFailure(fmt.Sprintf("service verification failed: %v", err), err)
-			} else {
-				p.Blank()
-				p.StepStart("doctor", "Ensuring service task defaults...")
-				updated, err := ensureServiceTaskDefaults(cfg)
-				if err != nil {
-					p.StepErr("doctor", fmt.Sprintf("Failed to ensure service task defaults: %v", err))
-					recordFailure(fmt.Sprintf("service task defaults failed: %v", err), err)
-				} else if len(updated) == 0 {
-					p.StepOK("doctor", "Service task defaults are configured")
-				} else {
-					sort.Strings(updated)
-					for _, svc := range updated {
-						p.Summary(fmt.Sprintf("  Updated service task defaults for %s", svc))
-					}
-					p.StepOK("doctor", fmt.Sprintf("Configured service task defaults for %d service(s)", len(updated)))
-				}
-				p.Blank()
-				p.StepStart("doctor", "Installing service dependencies...")
-				nonPythonCfg := &core.Config{}
-				for _, svc := range cfg.Services {
-					if svc.Archetype != "python" {
-						nonPythonCfg.Services = append(nonPythonCfg.Services, svc)
-					}
-				}
-				installed, err := installServiceDependencies(nonPythonCfg)
-				if err != nil {
-					p.StepErr("doctor", fmt.Sprintf("Failed to install service dependencies: %v", err))
-					recordFailure(fmt.Sprintf("service dependency installation failed: %v", err), err)
-				} else if len(installed) == 0 {
-					p.StepOK("doctor", "Service dependencies are installed")
-				} else {
-					sort.Strings(installed)
-					for _, svc := range installed {
-						p.Summary(fmt.Sprintf("  Installed service dependencies for %s", svc))
-					}
-					p.StepOK("doctor", fmt.Sprintf("Installed service dependencies for %d service(s)", len(installed)))
-				}
-				p.Blank()
-			}
-		}
-	}
-	p.Blank()
-
-	failures = append(failures, checkDoctorPythonReadiness(p, pythonConfig, uvVersion, uvErr)...)
-	p.Blank()
-
 	p.StepStart("doctor", "Installing git hooks...")
 	if err := installGitHooks(); err != nil {
 		p.StepErr("doctor", fmt.Sprintf("Failed to install git hooks: %v", err))
@@ -258,13 +172,6 @@ func (c *doctorCommand) Run(_ []string) error {
 		p.StepOK("doctor", "Git hooks configured")
 	}
 	p.Blank()
-
-	if shouldValidateManifest {
-		if err := validateManifestForDoctor("services.yaml", os.Stdout); err != nil {
-			recordFailure(err.Error(), err)
-		}
-		p.Blank()
-	}
 
 	return finishDoctor(p, failures)
 }
@@ -280,6 +187,131 @@ func doctorUVVersion() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+func loadDoctorConfig(path string) (*core.Config, bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, fmt.Errorf("inspect %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, true, fmt.Errorf("read %s: not a regular file", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, true, fmt.Errorf("read %s: %w", path, err)
+	}
+	var cfg core.Config
+	if err := validation.DecodeServicesManifestForDoctor(data, &cfg); err != nil {
+		return nil, true, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return &cfg, true, nil
+}
+
+func declaredDoctorFamilies(cfg *core.Config) (goRequired, nodeRequired, pythonRequired bool) {
+	if cfg == nil {
+		return
+	}
+	for _, svc := range cfg.Services {
+		switch {
+		case svc.Archetype == "go" || svc.Archetype == "go-tui":
+			goRequired = true
+		case usesPNPMInstallArchetype(svc.Archetype):
+			nodeRequired = true
+		case svc.Archetype == "python":
+			pythonRequired = true
+		}
+	}
+	return
+}
+
+func doctorFamilyConfig(cfg *core.Config, family string) *core.Config {
+	result := &core.Config{}
+	if cfg == nil {
+		return result
+	}
+	for _, svc := range cfg.Services {
+		if family == "go" && (svc.Archetype == "go" || svc.Archetype == "go-tui") || family == "node" && usesPNPMInstallArchetype(svc.Archetype) {
+			result.Services = append(result.Services, svc)
+		}
+	}
+	return result
+}
+
+func checkDoctorGo(p output.Printer, record func(string, error)) bool {
+	p.Summary("Go (1.25.7+):")
+	if err := checkCommand("go", "version"); err != nil {
+		p.StepErr("doctor", "Go is NOT installed")
+		p.Summary("  Install from: https://go.dev/dl/")
+		record("Go is not installed", err)
+		return false
+	}
+	cmd := core.CommandWithDefaultCI("go", "version")
+	if out, err := cmd.Output(); err == nil {
+		p.Summary(strings.TrimSpace(string(out)))
+	}
+	p.StepOK("doctor", "Go is installed")
+	p.Summary("go fix support:")
+	if err := checkGoFixSupport(); err != nil {
+		p.StepErr("doctor", "go fix is NOT available")
+		p.Summary(fmt.Sprintf("  %v", err))
+		printGoToolchainDiagnostics()
+		p.Summary("  Reinstall/upgrade Go from: https://go.dev/dl/")
+		record("go fix is not available", err)
+	} else {
+		p.Summary("available")
+		p.StepOK("doctor", "go fix is available")
+	}
+	p.Blank()
+	return true
+}
+
+func checkDoctorNode(p output.Printer, record func(string, error)) bool {
+	p.Summary("Node.js (22.x+):")
+	if err := checkCommand("node", "--version"); err != nil {
+		p.StepErr("doctor", "Node.js is NOT installed")
+		p.Summary("  Install from: https://nodejs.org/ or use nvm")
+		record("Node.js is not installed", err)
+		return false
+	}
+	cmd := core.CommandWithDefaultCI("node", "--version")
+	if out, err := cmd.Output(); err == nil {
+		p.Summary(strings.TrimSpace(string(out)))
+	}
+	p.StepOK("doctor", "Node.js is installed")
+	p.Blank()
+	return true
+}
+
+func checkDoctorPNPM(p output.Printer, record func(string, error)) bool {
+	p.Summary("pnpm (10.x+):")
+	if err := checkCommand("pnpm", "--version"); err == nil {
+		cmd := core.CommandWithDefaultCI("pnpm", "--version")
+		if out, runErr := cmd.Output(); runErr == nil {
+			p.Summary(strings.TrimSpace(string(out)))
+		}
+		p.StepOK("doctor", "pnpm is installed")
+		p.Blank()
+		return true
+	}
+	p.StepErr("doctor", "pnpm is NOT installed")
+	p.StepStart("doctor", "Installing pnpm...")
+	installCmd := core.CommandWithDefaultCI("npm", "install", "-g", "pnpm")
+	installCmd.Env = core.WithDefaultCI(installCmd.Environ())
+	installCmd.Stdout = os.Stdout
+	installCmd.Stderr = os.Stderr
+	if err := installCmd.Run(); err != nil {
+		p.StepErr("doctor", "Failed to install pnpm")
+		record("pnpm installation failed", err)
+		p.Blank()
+		return false
+	}
+	p.StepOK("doctor", "pnpm installed successfully")
+	p.Blank()
+	return true
+}
+
 func checkDoctorPythonReadiness(p output.Printer, cfg *core.Config, uvVersion string, uvErr error) []doctorFailure {
 	var services []core.Service
 	if cfg != nil {
@@ -293,6 +325,9 @@ func checkDoctorPythonReadiness(p output.Printer, cfg *core.Config, uvVersion st
 		}
 	}
 
+	if !configured {
+		return nil
+	}
 	p.Summary("Python uv workspace readiness:")
 	declared, err := pythonworkspace.RootWorkspaceDeclared(".")
 	if err != nil {
@@ -300,23 +335,16 @@ func checkDoctorPythonReadiness(p output.Printer, cfg *core.Config, uvVersion st
 		return []doctorFailure{{message: err.Error(), exitCode: core.ExitCodeValidation}}
 	}
 	if !declared {
-		if configured {
-			message := "configured Python services require a repository-root uv workspace in pyproject.toml"
-			p.StepErr("doctor", message)
-			return []doctorFailure{{message: message, exitCode: core.ExitCodeValidation}}
-		}
-		p.StepWarn("doctor", "No root uv workspace or configured Python members; skipping Python setup")
-		return nil
+		message := "configured Python services require a repository-root uv workspace in pyproject.toml"
+		p.StepErr("doctor", message)
+		return []doctorFailure{{message: message, exitCode: core.ExitCodeValidation}}
 	}
 	if uvErr != nil {
 		message := "Python workspace setup and member probes are blocked because uv is unavailable"
 		p.StepWarn("doctor", message)
 		return nil
 	}
-	if cfg == nil {
-		cfg = &core.Config{}
-	}
-	ws, err := pythonworkspace.Discover(".", cfg.Services)
+	ws, err := pythonworkspace.Discover(".", services)
 	if err != nil {
 		p.StepErr("doctor", fmt.Sprintf("Python workspace discovery failed: %v", err))
 		return []doctorFailure{{message: fmt.Sprintf("Python workspace discovery failed: %v", err), exitCode: core.ExitCodeValidation}}
@@ -787,7 +815,7 @@ export default defineConfig({
 func validateManifestForDoctor(path string, out io.Writer) error {
 	mode := output.DetectMode(out)
 	fmt.Fprintln(out, output.ApplyStyle(mode, output.StyleInfo, "🧭 Validating manifest policy..."))
-	report, err := validation.ValidateServicesManifest(path)
+	report, err := validation.ValidateServicesManifestForDoctor(path)
 	if err != nil {
 		return err
 	}
