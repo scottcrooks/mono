@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/scottcrooks/mono/internal/cli/core"
 	"github.com/scottcrooks/mono/internal/cli/selection"
+	"github.com/scottcrooks/mono/internal/cli/tasks"
 )
 
 func TestMapFilesToChangedServices(t *testing.T) {
@@ -261,6 +263,40 @@ func TestBuildCheckTaskPreview(t *testing.T) {
 	}
 	if rows[1].Service != "lib" || strings.Join(rows[1].Missing, ",") != "typecheck" {
 		t.Fatalf("unexpected second row: %+v", rows[1])
+	}
+	if len(rows[0].Invocations) == 0 || rows[0].Invocations[0].Source != "archetype default" || !reflect.DeepEqual(rows[0].Invocations[0].Argv, []string{"go", "fix", "./..."}) || rows[0].Invocations[0].Cwd != "" {
+		t.Fatalf("effective default invocation missing from preview: %+v", rows[0].Invocations)
+	}
+}
+
+func TestBuildCheckTaskPreviewUsesFileTargetsForPythonFormat(t *testing.T) {
+	repo := t.TempDir()
+	withWorkingDir(t, repo)
+	writeFile(t, repo, "apps/default/pyproject.toml", "[project]\nname='default-app'\n")
+	writeFile(t, repo, "apps/default/main.py", "pass\n")
+	writeFile(t, repo, "apps/override/pyproject.toml", "[project]\nname='override-app'\n")
+	cfg := &Config{Services: []Service{
+		{Name: "default", Path: "apps/default", Kind: "service", Archetype: "python"},
+		{Name: "override", Path: "apps/override", Kind: "service", Archetype: "python", Overrides: core.TaskOverrides{"format": {Command: []string{"sh", "./format.sh"}}}},
+	}}
+	rows := BuildCheckTaskPreviewWithFileTargets(cfg, []string{"default", "override"}, map[string][]string{"default": {"main.py"}}, true)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	if !reflect.DeepEqual(rows[0].Invocations[1].Argv, []string{"uv", "run", "--project", ".", "--no-sync", "--package", "default-app", "python", "-m", "ruff", "format", "--", "main.py"}) {
+		t.Fatalf("default format argv = %+v", rows[0].Invocations[1])
+	}
+	if !reflect.DeepEqual(rows[1].Skipped, []string{"format"}) {
+		t.Fatalf("override app without changed files not skipped: %+v", rows[1])
+	}
+	var overrideFormat *tasks.TaskInvocation
+	for i := range rows[1].Invocations {
+		if rows[1].Invocations[i].Task == tasks.TaskFormat {
+			overrideFormat = &rows[1].Invocations[i]
+		}
+	}
+	if overrideFormat == nil || overrideFormat.SkipReason != "no changed files" || !reflect.DeepEqual(overrideFormat.Argv, []string{"sh", "./format.sh"}) {
+		t.Fatalf("override format preview = %+v", overrideFormat)
 	}
 }
 

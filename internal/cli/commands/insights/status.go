@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/scottcrooks/mono/internal/cli/impact"
 	"github.com/scottcrooks/mono/internal/cli/output"
 )
 
@@ -30,7 +31,11 @@ func (c *statusCommand) Run(args []string) error {
 	if err != nil {
 		return err
 	}
-	rows := buildCheckTaskPreview(cfg, report.Impacted)
+	fileTargets, err := impact.BuildChangedFilesByService(cfg, baseRef)
+	if err != nil {
+		return fmt.Errorf("building changed file targets: %w", err)
+	}
+	rows := buildCheckTaskPreviewWithFileTargets(cfg, report.Impacted, fileTargets)
 
 	printStatusSection(printer, "Changed services", report.Changed)
 	printer.Blank()
@@ -83,14 +88,44 @@ func printCheckTaskSection(printer output.Printer, rows []CheckTaskPreview) {
 		return
 	}
 	for _, row := range rows {
-		present := "none"
-		missing := "none"
-		if len(row.Present) > 0 {
-			present = strings.Join(row.Present, ", ")
+		skipped := make(map[string]bool, len(row.Skipped))
+		for _, task := range row.Skipped {
+			skipped[task] = true
 		}
-		if len(row.Missing) > 0 {
-			missing = strings.Join(row.Missing, ", ")
+		runnable := []string{}
+		for _, task := range row.Present {
+			if !skipped[task] {
+				runnable = append(runnable, task)
+			}
+		}
+		skipNames := append(append([]string(nil), row.Skipped...), row.Missing...)
+		present := strings.Join(runnable, ", ")
+		if present == "" {
+			present = "none"
+		}
+		missing := strings.Join(skipNames, ", ")
+		if missing == "" {
+			missing = "none"
 		}
 		printer.Summary(fmt.Sprintf("  - %s: run [%s], skip [%s]", row.Service, present, missing))
+		for _, invocation := range row.Invocations {
+			command := ""
+			quoted := make([]string, len(invocation.Argv))
+			for i, arg := range invocation.Argv {
+				quoted[i] = fmt.Sprintf("%q", arg)
+			}
+			command = strings.Join(quoted, " ")
+			if invocation.Error != "" {
+				command = "error: " + invocation.Error
+			}
+			suffix := ""
+			if invocation.SkipReason != "" {
+				suffix = "; skipped: " + invocation.SkipReason
+			}
+			printer.Summary(fmt.Sprintf("      %s (%s): %s (cwd %s%s)", invocation.Task, invocation.Source, command, invocation.Cwd, suffix))
+			if invocation.Override && invocation.Task == "format" {
+				printer.Summary("      format override owns app-wide formatting; no file targets are appended")
+			}
+		}
 	}
 }

@@ -277,3 +277,11 @@ func TestDefaultCommandLogShowsSplitEffectiveArgv(t *testing.T) {
 		t.Fatalf("default argv display = %q", stdout)
 	}
 }
+
+func TestFormatNoFilesSkipPrecedesMissingManagedRecipe(t *testing.T) {
+	svc := Service{Name: "app", Path: t.TempDir(), Archetype: "unknown", Overrides: core.TaskOverrides{"format": {Command: []string{"just", "format"}}}}
+	invocation := ResolveTaskInvocationWithFileTargets(svc, TaskFormat, false, nil, true)
+	if !invocation.Supported || invocation.Error != "" || invocation.SkipReason != "no changed files" {
+		t.Fatalf("format preview = %+v", invocation)
+	}
+}

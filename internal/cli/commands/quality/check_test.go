@@ -456,6 +456,118 @@ func TestCheckCommandReturnsErrorAfterRunningAllPhasesOnFailures(t *testing.T) {
 	}
 }
 
+func TestCheckContinuesAfterMissingManagedOverride(t *testing.T) {
+	repo := initCheckRepoWithFeatureChange(t)
+	writeFile(t, repo, "services.yaml", `services:
+  - name: api
+    path: apps/api
+    kind: service
+    archetype: go
+    overrides:
+      lint:
+        command: [just, lint]
+`)
+	writeFile(t, repo, "apps/api/api.go", "package api\n// changed\n")
+	bin := t.TempDir()
+	log := filepath.Join(repo, "go.log")
+	writeFile(t, bin, "go", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GO_LOG\"\nexit 0\n")
+	if err := os.Chmod(filepath.Join(bin, "go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GO_LOG", log)
+	withWorkingDir(t, repo)
+	original := runCheckDependencyInstalls
+	runCheckDependencyInstalls = func(_ *Config, _ []string) ([]DependencyInstallResult, error) { return nil, nil }
+	t.Cleanup(func() { runCheckDependencyInstalls = original })
+	stdout := captureStdout(t, func() {
+		err := (&checkCLICommand{}).Run([]string{"mono", "check", "--base", "main", "--concurrency", "1", "--no-cache"})
+		if err == nil || !strings.Contains(err.Error(), "1 phase(s) had task failures") {
+			t.Fatalf("check error = %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "Check complete:") {
+		t.Fatalf("missing aggregate summary: %s", stdout)
+	}
+	if !strings.Contains(stdout, "failed=1") {
+		t.Fatalf("missing aggregate override failure summary: %s", stdout)
+	}
+	commands, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(commands), "test ./...") {
+		t.Fatalf("later test phase did not execute: %q", commands)
+	}
+}
+
+func TestCheckPythonOverrideKeepsLockedPreparationAndExactCommand(t *testing.T) {
+	repo := initTestGitRepo(t)
+	writeFile(t, repo, "pyproject.toml", "[tool.uv.workspace]\nmembers=['apps/*']\n")
+	writeFile(t, repo, "uv.lock", "version = 1\n")
+	writeFile(t, repo, "apps/api/pyproject.toml", "[project]\nname='actual-project'\nversion='0.1.0'\n")
+	writeFile(t, repo, "apps/api/main.py", "value = 1\n")
+	writeFile(t, repo, "apps/api/lint.sh", "printf '%s|%s\\n' \"$UV_PROJECT_ENVIRONMENT\" \"$1\" > override.log\n")
+	writeFile(t, repo, "services.yaml", `services:
+  - name: api
+    path: apps/api
+    kind: service
+    archetype: python
+    overrides:
+      lint:
+        command: [sh, ./lint.sh, "exact arg"]
+`)
+	gitRun(t, repo, "add", ".")
+	gitRun(t, repo, "commit", "-m", "python fixture")
+	gitRun(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "apps/api/main.py", "value = 2\n")
+	bin := t.TempDir()
+	uvLog := filepath.Join(repo, "uv.log")
+	uvScript := `#!/bin/sh
+printf '%s\n' "$*" >> "$UV_LOG"
+case "$*" in
+  --version) echo 'uv 0.14.0' ;;
+  *"python -c"*) printf '{"python_version":"3.12.0","implementation":"cpython","cache_tag":"cpython-312","executable":"%s/.venv/bin/python","platform":"Darwin","machine":"arm64"}' "$PWD" ;;
+esac
+exit 0
+`
+	writeFile(t, bin, "uv", uvScript)
+	if err := os.Chmod(filepath.Join(bin, "uv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("UV_LOG", uvLog)
+	if err := os.MkdirAll(filepath.Join(repo, ".venv", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	withWorkingDir(t, repo)
+	if err := (&checkCLICommand{}).Run([]string{"mono", "check", "--base", "main", "--no-buffer", "--concurrency", "1"}); err != nil {
+		t.Fatalf("check failed: %v", err)
+	}
+	transcript, err := os.ReadFile(filepath.Join(repo, "apps/api/override.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(transcript) != filepath.Join(canonicalRepo, ".venv")+"|exact arg\n" {
+		t.Fatalf("override did not receive prepared env and exact argv: %q", transcript)
+	}
+	uvCalls, err := os.ReadFile(uvLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(uvCalls)
+	if !strings.Contains(logText, "sync --project . --locked --all-packages") || !strings.Contains(logText, "--package actual-project") {
+		t.Fatalf("locked preparation/default Python tasks missing: %s", logText)
+	}
+	if strings.Contains(logText, "ruff check .") {
+		t.Fatalf("Python override was replaced by Ruff args: %s", logText)
+	}
+}
+
 func TestCheckCommandAllRunsEvenWithoutImpactedServices(t *testing.T) {
 	repo := initCheckRepoWithFeatureChange(t)
 	withWorkingDir(t, repo)

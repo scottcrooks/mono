@@ -196,6 +196,58 @@ streaming services start independently, so another service may already be runnin
 Files are read during each child's preparation; there is no atomic snapshot across
 services. Restart `mono dev` to pick up edits; files are not watched or reloaded.
 
+## App-local task overrides
+
+Service entries may replace a normal task with an explicit argv array. Mono
+still selects and schedules each service independently, and runs the command
+from that service directory:
+
+```yaml
+services:
+  - name: api
+    path: apps/api
+    kind: service
+    archetype: python
+    overrides:
+      lint:
+        command: [just, lint]
+        inputs: [../../tools/lint-policy.toml]
+```
+
+`overrides.<task>` accepts only `command` and optional `inputs`. The command
+must be a nonempty string array with a nonblank executable. Arguments are
+passed as written without a shell. Overrides work for normal tasks even when
+the service archetype has no default command. The legacy `commands` map is
+separate and does not define task overrides. Dependency installation cannot
+be overridden. Python task overrides keep Mono's locked uv preparation and
+prepared environment, without adding Ruff arguments. `test --integration`
+keeps its specialized default runner behavior.
+
+Bare or explicitly pathed `just` and `make` executables are managed runners.
+Mono binds them to the first regular file beside the service: `Justfile`,
+`justfile`, `.justfile`, or `GNUmakefile`, `makefile`, `Makefile`, respectively.
+One leading `-f`/`--justfile`/`--file` selector may choose another file inside
+the service. Other runner options, directory changes, make variable
+assignments, and option terminators are rejected; use a service-local script
+for advanced runner features. Managed make removes inherited `MAKEFILES`,
+`MAKEFLAGS`, and `MFLAGS`. Recipes can still deliberately include external
+files, so local entry-point binding is not a sandbox.
+
+Mono observes every conventional recipe candidate, explicitly selected recipe,
+and directly named app-local script for affected selection. `inputs` adds
+external file or glob dependencies relative to the service directory. Paths
+must stay inside the repository; `*`, `?`, character classes, and `**` are
+supported, and deleted paths still match. An edit seeds declaring services and
+their reverse dependents. Editing `services.yaml` seeds all services. Opaque
+overrides bypass Mono's success cache and run whenever selected; actual-file
+hash caching is tracked separately in SCO-475. Undeclared external dependencies
+and caches internal to the recipe tool remain outside Mono's tracking.
+
+`mono status` shows each override's effective command, working directory, and
+entry-point error without launching tools or preparing runtimes. A format
+override receives no guessed file arguments and owns its app-wide formatting;
+`mono check` keeps its existing no-changed-files format skip.
+
 ## Integration test environment files
 
 Run integration tests explicitly with `mono test --integration [service ...]`.

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/scottcrooks/mono/internal/cli/pythonworkspace"
 )
 
 type TaskRequest struct {
@@ -34,6 +36,78 @@ type ResolvedTaskNode struct {
 type TaskResolution struct {
 	Task  TaskName
 	Nodes []ResolvedTaskNode
+}
+
+type TaskInvocation struct {
+	Task       TaskName
+	Argv       []string
+	Cwd        string
+	Source     string
+	Override   bool
+	Supported  bool
+	Error      string
+	SkipReason string
+}
+
+// ResolveTaskInvocation previews one task command without preparing runtimes or executing tools.
+func ResolveTaskInvocation(svc Service, task TaskName, integration bool) TaskInvocation {
+	return ResolveTaskInvocationWithFileTargets(svc, task, integration, nil, false)
+}
+
+// ResolveTaskInvocationWithFileTargets mirrors the executor's format-file and
+// no-files decisions without preparing a runtime or launching a command.
+func ResolveTaskInvocationWithFileTargets(svc Service, task TaskName, integration bool, files []string, useTargets bool) TaskInvocation {
+	req := TaskRequest{Task: task, Services: []string{svc.Name}, ExactServices: true, Integration: integration}
+	if useTargets {
+		req.FileTargets = map[string][]string{svc.Name: files}
+	}
+	resolution, err := resolveTaskRequest(&Config{Services: []Service{svc}}, req)
+	result := TaskInvocation{Task: task, Cwd: svc.Path, Source: "archetype default"}
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	if len(resolution.Nodes) != 1 {
+		result.Error = "task invocation could not be resolved"
+		return result
+	}
+	node := resolution.Nodes[0]
+	result.Override = node.Override
+	if node.Override {
+		result.Source = "override"
+	}
+	if node.SkipReason != "" && node.InvocationError != "" {
+		result.Supported = true
+		result.SkipReason = node.SkipReason
+		return result
+	}
+	if node.InvocationError != "" {
+		result.Supported = true
+		result.Error = node.InvocationError
+		return result
+	}
+	if node.Command == "" {
+		result.Error = node.SkipReason
+		return result
+	}
+	result.Supported = true
+	result.SkipReason = node.SkipReason
+	if node.Override {
+		result.Argv = append([]string{node.Command}, node.CommandArgs...)
+		return result
+	}
+	if svc.Archetype == "python" {
+		name, readErr := pythonworkspace.ReadProjectName(svc.Path)
+		if readErr != nil {
+			result.Error = fmt.Sprintf("cannot preview Python task: %v", readErr)
+			return result
+		}
+		result.Argv = append([]string{"uv"}, pythonPhaseArgs(task, name, node.AffectedFiles)...)
+		return result
+	}
+	command := commandForExecution(svc, node.Node, node.Command, node.AffectedFiles, TaskRunOptions{})
+	result.Argv = strings.Fields(command)
+	return result
 }
 
 func resolveTaskRequest(cfg *Config, req TaskRequest) (*TaskResolution, error) {
