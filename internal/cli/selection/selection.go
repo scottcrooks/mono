@@ -57,6 +57,11 @@ func buildImpactReport(cfg *core.Config, baseFlag string) (*impactReport, error)
 	changed := mapFilesToChangedServices(cfg, files)
 	seeds := append([]string(nil), changed...)
 	seeds = append(seeds, pythonworkspace.SharedInputSeeds(".", cfg.Services, files)...)
+	overrideSeeds, err := core.OverrideInputSeeds(".", cfg, files)
+	if err != nil {
+		return nil, err
+	}
+	seeds = append(seeds, overrideSeeds...)
 	reverse := buildReverseDeps(cfg)
 	return &impactReport{Impacted: computeImpactedClosure(seeds, reverse)}, nil
 }
@@ -117,7 +122,7 @@ func changedFiles(baseRef string) ([]string, error) {
 }
 
 func gitNameOnlyDiff(refRange string) ([]string, error) {
-	out, err := gitOutput("diff", "--name-only", "-z", refRange)
+	out, err := gitOutput("diff", "--name-only", "--no-renames", "-z", refRange)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +130,7 @@ func gitNameOnlyDiff(refRange string) ([]string, error) {
 }
 
 func gitStagedFiles() ([]string, error) {
-	out, err := gitOutput("diff", "--name-only", "-z", "--cached")
+	out, err := gitOutput("diff", "--name-only", "--no-renames", "-z", "--cached")
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +138,7 @@ func gitStagedFiles() ([]string, error) {
 }
 
 func gitUnstagedFiles() ([]string, error) {
-	out, err := gitOutput("diff", "--name-only", "-z")
+	out, err := gitOutput("diff", "--name-only", "--no-renames", "-z")
 	if err != nil {
 		return nil, err
 	}

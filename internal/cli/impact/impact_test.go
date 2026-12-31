@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/scottcrooks/mono/internal/cli/selection"
 )
 
 func TestMapFilesToChangedServices(t *testing.T) {
@@ -337,6 +339,129 @@ func TestBuildChangedFilesByService(t *testing.T) {
 		"lib": []string{"lib.go"},
 	}) {
 		t.Fatalf("unexpected changed files by service: %+v", filesByService)
+	}
+}
+
+func TestOverrideInputRenameSelectionParity(t *testing.T) {
+	repo := initTestGitRepo(t)
+	writeFile(t, repo, "services.yaml", `services:
+  - name: worker
+    path: apps/team/worker
+    kind: service
+    archetype: unknown
+    depends: []
+    overrides:
+      lint:
+        command: [sh, ./lint.sh]
+        inputs: [../../../shared/policy.toml]
+  - name: client
+    path: apps/client
+    kind: service
+    archetype: unknown
+    depends: [worker]
+`)
+	writeFile(t, repo, "apps/team/worker/lint.sh", "exit 0\n")
+	writeFile(t, repo, "apps/client/client.txt", "client\n")
+	writeFile(t, repo, "shared/policy.toml", "policy\n")
+	gitRun(t, repo, "add", ".")
+	gitRun(t, repo, "commit", "-m", "initial")
+	gitRun(t, repo, "branch", "-M", "main")
+	gitRun(t, repo, "checkout", "-b", "feature/override-rename")
+	if err := os.Rename(filepath.Join(repo, "shared/policy.toml"), filepath.Join(repo, "shared/renamed-policy.toml")); err != nil {
+		t.Fatal(err)
+	}
+	withWorkingDir(t, repo)
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"client", "worker"}
+	got, err := selection.ResolveTargetServices(cfg, nil, "main", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("selection targets = %v, want %v", got, want)
+	}
+	report, err := BuildImpactReport(cfg, "main", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(report.Impacted, want) {
+		t.Fatalf("impact targets = %v, want %v", report.Impacted, want)
+	}
+	byService, err := BuildChangedFilesByService(cfg, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := byService["worker"]; !ok {
+		t.Fatalf("declared input owner missing from check map: %v", byService)
+	}
+}
+
+func TestOverrideInputRenameParityAcrossCommittedStagedAndWorkingChanges(t *testing.T) {
+	repo := initTestGitRepo(t)
+	writeFile(t, repo, "services.yaml", `services:
+  - name: committed-owner
+    path: apps/committed
+    kind: service
+    archetype: unknown
+    overrides:
+      lint:
+        command: [echo, lint]
+        inputs: [../../shared/committed-old.toml]
+  - name: staged-owner
+    path: apps/staged
+    kind: service
+    archetype: unknown
+    overrides:
+      lint:
+        command: [echo, lint]
+        inputs: [../../shared/staged-old.toml]
+  - name: working-owner
+    path: apps/working
+    kind: service
+    archetype: unknown
+    overrides:
+      lint:
+        command: [echo, lint]
+        inputs: [../../shared/working-old.toml]
+`)
+	for _, name := range []string{"committed", "staged", "working"} {
+		writeFile(t, repo, "shared/"+name+"-old.toml", "input\n")
+	}
+	gitRun(t, repo, "add", ".")
+	gitRun(t, repo, "commit", "-m", "initial")
+	gitRun(t, repo, "branch", "-M", "main")
+	gitRun(t, repo, "checkout", "-b", "feature/rename-states")
+	if err := os.Rename(filepath.Join(repo, "shared/committed-old.toml"), filepath.Join(repo, "shared/committed-new.toml")); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-m", "committed rename")
+	if err := os.Rename(filepath.Join(repo, "shared/staged-old.toml"), filepath.Join(repo, "shared/staged-new.toml")); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", "-A")
+	if err := os.Rename(filepath.Join(repo, "shared/working-old.toml"), filepath.Join(repo, "shared/working-new.toml")); err != nil {
+		t.Fatal(err)
+	}
+	withWorkingDir(t, repo)
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"committed-owner", "staged-owner", "working-owner"}
+	selected, err := selection.ResolveTargetServices(cfg, nil, "main", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := BuildImpactReport(cfg, "main", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(selected, want) || !reflect.DeepEqual(report.Impacted, want) {
+		t.Fatalf("rename parity selected=%v impact=%v want=%v", selected, report.Impacted, want)
 	}
 }
 
