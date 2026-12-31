@@ -48,6 +48,11 @@ func BuildImpactReport(cfg *Config, baseFlag string, includeExplain bool) (*Impa
 	changed := mapFilesToChangedServices(cfg, files)
 	seeds := append([]string(nil), changed...)
 	seeds = append(seeds, pythonworkspace.SharedInputSeeds(".", cfg.Services, files)...)
+	overrideSeeds, err := core.OverrideInputSeeds(".", cfg, files)
+	if err != nil {
+		return nil, err
+	}
+	seeds = append(seeds, overrideSeeds...)
 	reverse := buildReverseDeps(cfg)
 	impacted := computeImpactedClosure(seeds, reverse)
 
@@ -134,11 +139,21 @@ func BuildChangedFilesByService(cfg *Config, baseFlag string) (map[string][]stri
 		return nil, err
 	}
 
-	return mapChangedFilesByService(cfg, files), nil
+	byService := mapChangedFilesByService(cfg, files)
+	seeds, err := core.OverrideInputSeeds(".", cfg, files)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range seeds {
+		if _, exists := byService[name]; !exists {
+			byService[name] = []string{}
+		}
+	}
+	return byService, nil
 }
 
 func gitNameOnlyDiff(refRange string) ([]string, error) {
-	out, err := gitOutput("diff", "--name-only", "-z", refRange)
+	out, err := gitOutput("diff", "--name-only", "--no-renames", "-z", refRange)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +161,7 @@ func gitNameOnlyDiff(refRange string) ([]string, error) {
 }
 
 func gitStagedFiles() ([]string, error) {
-	out, err := gitOutput("diff", "--name-only", "-z", "--cached")
+	out, err := gitOutput("diff", "--name-only", "--no-renames", "-z", "--cached")
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +169,7 @@ func gitStagedFiles() ([]string, error) {
 }
 
 func gitUnstagedFiles() ([]string, error) {
-	out, err := gitOutput("diff", "--name-only", "-z")
+	out, err := gitOutput("diff", "--name-only", "--no-renames", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -320,6 +335,10 @@ func computeExplainChains(changed []string, reverse map[string][]string) map[str
 }
 
 func BuildCheckTaskPreview(cfg *Config, impacted []string) []CheckTaskPreview {
+	return BuildCheckTaskPreviewWithFileTargets(cfg, impacted, nil, false)
+}
+
+func BuildCheckTaskPreviewWithFileTargets(cfg *Config, impacted []string, filesByService map[string][]string, useFileTargets bool) []CheckTaskPreview {
 	required := []string{"fix", "format", "lint", "typecheck", "test"}
 	rows := make([]CheckTaskPreview, 0, len(impacted))
 	for _, name := range impacted {
