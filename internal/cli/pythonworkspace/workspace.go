@@ -51,6 +51,28 @@ type rootDocument struct {
 	} `toml:"tool"`
 }
 
+// ReadProjectName reads only one member manifest for command previews. It does
+// not discover a workspace, probe an interpreter, or prepare dependencies.
+func ReadProjectName(servicePath string) (string, error) {
+	manifest := filepath.Join(servicePath, "pyproject.toml")
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		return "", err
+	}
+	var doc rootDocument
+	if err := toml.Unmarshal(data, &doc); err != nil {
+		return "", fmt.Errorf("parse Python project manifest %s: %w", manifest, err)
+	}
+	if doc.Project == nil {
+		return "", fmt.Errorf("Python project manifest %s has no [project].name", manifest)
+	}
+	project, err := parseProject(doc.Project.Name, manifest)
+	if err != nil {
+		return "", err
+	}
+	return project.Name, nil
+}
+
 var projectNameRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
 
 func NormalizeProjectName(name string) string {
