@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/scottcrooks/mono/internal/cli/core"
+	"github.com/scottcrooks/mono/internal/cli/pythonworkspace"
 )
 
 func ResolveTargetServices(cfg *core.Config, explicit []string, baseRef string, all bool) ([]string, error) {
@@ -54,8 +55,10 @@ func buildImpactReport(cfg *core.Config, baseFlag string) (*impactReport, error)
 	}
 
 	changed := mapFilesToChangedServices(cfg, files)
+	seeds := append([]string(nil), changed...)
+	seeds = append(seeds, pythonworkspace.SharedInputSeeds(".", cfg.Services, files)...)
 	reverse := buildReverseDeps(cfg)
-	return &impactReport{Impacted: computeImpactedClosure(changed, reverse)}, nil
+	return &impactReport{Impacted: computeImpactedClosure(seeds, reverse)}, nil
 }
 
 func resolveBaseRef(baseFlag string) (string, error) {
@@ -114,48 +117,35 @@ func changedFiles(baseRef string) ([]string, error) {
 }
 
 func gitNameOnlyDiff(refRange string) ([]string, error) {
-	out, err := gitOutput("diff", "--name-only", refRange)
+	out, err := gitOutput("diff", "--name-only", "-z", refRange)
 	if err != nil {
 		return nil, err
 	}
-	return parseNameOnlyLines(out), nil
+	return core.ParseGitPaths(out), nil
 }
 
 func gitStagedFiles() ([]string, error) {
-	out, err := gitOutput("diff", "--name-only", "--cached")
+	out, err := gitOutput("diff", "--name-only", "-z", "--cached")
 	if err != nil {
 		return nil, err
 	}
-	return parseNameOnlyLines(out), nil
+	return core.ParseGitPaths(out), nil
 }
 
 func gitUnstagedFiles() ([]string, error) {
-	out, err := gitOutput("diff", "--name-only")
+	out, err := gitOutput("diff", "--name-only", "-z")
 	if err != nil {
 		return nil, err
 	}
-	return parseNameOnlyLines(out), nil
+	return core.ParseGitPaths(out), nil
 }
 
 func gitUntrackedFiles() ([]string, error) {
-	out, err := gitOutput("ls-files", "--others", "--exclude-standard")
+	out, err := gitOutput("ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return nil, err
 	}
-	return parseNameOnlyLines(out), nil
-}
-
-func parseNameOnlyLines(raw string) []string {
-	lines := strings.Split(strings.TrimSpace(raw), "\n")
-	files := make([]string, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		files = append(files, filepath.ToSlash(trimmed))
-	}
-	return files
+	return core.ParseGitPaths(out), nil
 }
 
 func mapFilesToChangedServices(cfg *core.Config, files []string) []string {

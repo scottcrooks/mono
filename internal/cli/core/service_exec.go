@@ -99,6 +99,8 @@ func CommandFromParts(ctx context.Context, parts []string) (*exec.Cmd, error) {
 	switch parts[0] {
 	case "go":
 		return exec.CommandContext(ctx, "go", args...), nil //nolint:gosec
+	case "uv":
+		return exec.CommandContext(ctx, "uv", args...), nil //nolint:gosec
 	case "pnpm":
 		return exec.CommandContext(ctx, "pnpm", args...), nil //nolint:gosec
 	case "npx":

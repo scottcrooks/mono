@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -12,7 +13,10 @@ type TaskRequest struct {
 	Services      []string
 	ExactServices bool
 	Integration   bool
-	FileTargets   map[string][]string
+	// Production FileTargets are member-relative, matching
+	// BuildChangedFilesByService. Non-Python resolution also preserves legacy
+	// repository-relative callers.
+	FileTargets map[string][]string
 }
 
 type ResolvedTaskNode struct {
@@ -77,11 +81,11 @@ func formatTargetsForService(svc Service, files []string) []string {
 	prefix := normalizeTaskServicePath(svc.Path)
 	targets := make([]string, 0, len(files))
 	for _, file := range files {
-		normalized := filepath.ToSlash(strings.TrimSpace(file))
+		normalized := filepath.ToSlash(file)
 		if normalized == "" {
 			continue
 		}
-		if prefix != "" {
+		if prefix != "" && svc.Archetype != "python" {
 			if normalized == prefix {
 				continue
 			}
@@ -90,7 +94,43 @@ func formatTargetsForService(svc Service, files []string) []string {
 			}
 		}
 		if normalized != "" {
-			targets = append(targets, normalized)
+			if svc.Archetype != "python" {
+				targets = append(targets, normalized)
+				continue
+			}
+			// Python FileTargets follow mapChangedFilesByService's contract and are
+			// always relative to the member. Do not infer provenance from the
+			// filesystem: a member-relative path can itself begin with the member
+			// directory name, and a deleted repository-relative path is ambiguous.
+			serviceRoot, err := filepath.Abs(svc.Path)
+			if err != nil {
+				continue
+			}
+			if !strings.HasSuffix(normalized, ".py") && !strings.HasSuffix(normalized, ".pyi") {
+				continue
+			}
+			clean := filepath.Clean(filepath.FromSlash(normalized))
+			if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+				continue
+			}
+			targetPath := filepath.Join(serviceRoot, clean)
+			info, err := os.Stat(targetPath)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			resolvedRoot, err := filepath.EvalSymlinks(serviceRoot)
+			if err != nil {
+				continue
+			}
+			resolvedTarget, err := filepath.EvalSymlinks(targetPath)
+			if err != nil {
+				continue
+			}
+			rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			targets = append(targets, filepath.ToSlash(clean))
 		}
 	}
 	sort.Strings(targets)

@@ -198,6 +198,7 @@ func newTelemetryLifecycleFixture(t *testing.T, resources map[string]string) *te
 }
 
 func TestTelemetryLifecycleInstallDownUp(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	f := newTelemetryLifecycleFixture(t, map[string]string{})
 	k := telemetryKube{run: f.run}
 	ctx := context.Background()
@@ -236,6 +237,7 @@ func TestTelemetryLifecycleInstallDownUp(t *testing.T) {
 }
 
 func TestTelemetryLifecyclePreflightRejectsWithoutMutation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	for _, tc := range []struct {
 		name, conflict string
 		o              telemetryOptions
@@ -273,6 +275,7 @@ func TestTelemetryLifecyclePreflightRejectsWithoutMutation(t *testing.T) {
 }
 
 func TestTelemetryLifecycleAdoptionAndRetry(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	for _, tc := range []struct {
 		name      string
 		fail      string
@@ -311,6 +314,7 @@ func TestTelemetryLifecycleAdoptionAndRetry(t *testing.T) {
 }
 
 func TestTelemetryDownMissingDoesNotInstall(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	f := newTelemetryLifecycleFixture(t, map[string]string{})
 	if err := (telemetryKube{run: f.run}).down(context.Background(), "kind-fixture"); err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Fatalf("expected missing installation: %v", err)

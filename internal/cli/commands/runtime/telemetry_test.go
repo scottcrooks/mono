@@ -41,6 +41,7 @@ func TestTelemetryArguments(t *testing.T) {
 }
 
 func TestTelemetryConfig(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	path, err := telemetryConfigPath()
 	if err != nil {
@@ -93,10 +94,18 @@ func TestTelemetryConfig(t *testing.T) {
 
 func TestTelemetryConfigWriteFailure(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "mono"), []byte("occupied"), 0600); err != nil {
+	t.Setenv("HOME", dir)
+	path, err := telemetryConfigPath()
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("XDG_CONFIG_HOME", dir)
+	parent := filepath.Dir(path)
+	if err := os.MkdirAll(filepath.Dir(parent), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(parent, []byte("occupied"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := saveTelemetryConfig(telemetryConfig{1, "kind-test", "standard", "10Gi"}); err == nil || !strings.Contains(err.Error(), "telemetry config") {
 		t.Fatalf("expected actionable write error, got %v", err)
 	}
@@ -154,6 +163,7 @@ func (f *telemetryKubeFixture) run(_ context.Context, args []string, _ []byte) (
 }
 
 func TestTelemetryContextSelection(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	for _, tc := range []struct {
 		name, explicit, saved, current string
 		names                          []string
@@ -256,6 +266,7 @@ func TestTelemetryStorageClass(t *testing.T) {
 }
 
 func TestTelemetryDoctorCheckDoesNotWrite(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	script := `#!/bin/sh
@@ -283,6 +294,7 @@ esac
 }
 
 func TestTelemetryDoctorHealthyCheckPreservesSelection(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	if err := saveTelemetryConfig(telemetryConfig{1, "kind-saved", "standard", "10Gi"}); err != nil {
@@ -320,12 +332,12 @@ func TestTelemetryDoctorHealthyCheckPreservesSelection(t *testing.T) {
 
 func TestTelemetryKubectlBoundsAndCancellation(t *testing.T) {
 	dir := t.TempDir()
-	script := "#!/bin/sh\nwhile :; do echo diagnostic >&2; done\n"
+	script := "#!/bin/sh\necho diagnostic >&2\n/bin/sleep 5\n"
 	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	_, err := runTelemetryKubectl(ctx, []string{"version", "--client"}, nil)

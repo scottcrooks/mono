@@ -1,11 +1,13 @@
 module github.com/scottcrooks/mono
 
-go 1.25
+go 1.27.5
 
 require (
+	github.com/bmatcuk/doublestar/v4 v4.8.1
 	github.com/golang-migrate/migrate/v4 v4.18.3
 	github.com/jackc/pgx/v5 v5.7.2
 	github.com/joho/godotenv v1.5.1
+	github.com/pelletier/go-toml/v2 v2.2.4
 	golang.org/x/sys v0.31.0
 	golang.org/x/term v0.30.0
 	gopkg.in/yaml.v3 v3.0.1

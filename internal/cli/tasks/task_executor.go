@@ -20,6 +20,7 @@ import (
 
 	"github.com/scottcrooks/mono/internal/cli/core"
 	"github.com/scottcrooks/mono/internal/cli/output"
+	"github.com/scottcrooks/mono/internal/cli/pythonworkspace"
 )
 
 var runTaskRequestWithConfig = RunOrchestratedTaskRequestWithConfig
@@ -32,9 +33,11 @@ type taskExecutor struct {
 }
 
 type readyTask struct {
-	resolved ResolvedTaskNode
-	cacheKey string
-	env      []string
+	resolved           ResolvedTaskNode
+	cacheKey           string
+	env                []string
+	args               []string
+	pythonSourceDigest string
 }
 
 func newTaskExecutor() taskExecutor {
@@ -118,6 +121,13 @@ func RunOrchestratedTaskRequestWithConfig(cfg *Config, req TaskRequest, opts Tas
 		return nil, err
 	}
 	if opts.PreparedRun != nil {
+		if opts.PythonPrepared == nil {
+			preparedPython, err := probePreparedPythonForRun(cfg, opts.PreparedRun)
+			if err != nil {
+				return nil, err
+			}
+			opts.PythonPrepared = preparedPython
+		}
 		return RunPreparedTaskRun(opts.PreparedRun, opts)
 	}
 	prepared, err := PrepareTaskRun(cfg, req)
@@ -140,7 +150,33 @@ func RunOrchestratedTaskRequestWithConfig(cfg *Config, req TaskRequest, opts Tas
 			return nil, nil
 		}
 	}
+	if opts.PythonPrepared == nil {
+		preparedPython, err := probePreparedPythonForRun(cfg, prepared)
+		if err != nil {
+			return nil, err
+		}
+		opts.PythonPrepared = preparedPython
+	}
 	return RunPreparedTaskRun(prepared, opts)
+}
+
+func probePreparedPythonForRun(cfg *Config, run *PreparedTaskRun) (*pythonworkspace.Prepared, error) {
+	selected := false
+	for _, node := range run.graph.nodes {
+		selected = selected || node.Service.Archetype == "python"
+	}
+	if !selected {
+		return nil, nil
+	}
+	ws, err := pythonworkspace.Discover(".", cfg.Services)
+	if err != nil {
+		return nil, fmt.Errorf("discover Python workspace for direct task: %w", err)
+	}
+	prepared, err := pythonworkspace.Probe(context.Background(), ws)
+	if err != nil {
+		return nil, fmt.Errorf("Python task requires a prepared shared environment; run `mono check` or `mono doctor`: %w", err)
+	}
+	return prepared, nil
 }
 
 func validateIntegrationFocusPolicy(cfg *Config, opts TaskRunOptions) error {
@@ -196,7 +232,26 @@ func (e taskExecutor) execute(ctx context.Context, graph *taskGraph, opts TaskRu
 		for _, resolved := range ready {
 			node := resolved.Node
 			cmdString := commandForExecution(resolved.Service, node, resolved.Command, resolved.AffectedFiles, opts)
+			commandArgs := append([]string(nil), resolved.CommandArgs...)
 			var childEnv []string
+			pythonSourceDigest := ""
+			if resolved.Service.Archetype == "python" {
+				if opts.PythonPrepared == nil || opts.PythonPrepared.Workspace == nil {
+					preBatch = append(preBatch, TaskRunResult{Node: node, Status: TaskStatusFailed, Err: fmt.Errorf("[%s] Python workspace must be prepared before task execution", node)})
+					preFailed = true
+					delete(remaining, node)
+					continue
+				}
+				member, ok := pythonMemberForService(opts.PythonPrepared.Workspace, resolved.Service.Name)
+				if !ok {
+					preBatch = append(preBatch, TaskRunResult{Node: node, Status: TaskStatusFailed, Err: fmt.Errorf("[%s] Python service has no discovered workspace member", node)})
+					preFailed = true
+					delete(remaining, node)
+					continue
+				}
+				commandArgs = pythonPhaseArgs(node.Task, member.Project.Name, resolved.AffectedFiles)
+				childEnv = pythonworkspace.ChildEnvironment(os.Environ(), opts.PythonPrepared.Workspace.RootDir)
+			}
 			if opts.Integration && node.Task == TaskTest {
 				if len(resolved.Environment) > 0 {
 					childEnv = append([]string(nil), resolved.Environment...)
@@ -223,7 +278,9 @@ func (e taskExecutor) execute(ctx context.Context, graph *taskGraph, opts TaskRu
 			baseKey := ""
 			if taskUsesCache(node.Task) {
 				var err error
-				if opts.Integration && node.Task == TaskTest {
+				if resolved.Service.Archetype == "python" {
+					baseKey, pythonSourceDigest, err = buildPythonTaskCacheKey(resolved.Service, node.Task, append([]string{"uv"}, commandArgs...), childEnv, opts.PythonPrepared.Workspace, opts.PythonPrepared.Runtime)
+				} else if opts.Integration && node.Task == TaskTest {
 					cacheCommand := cmdString + "\nintegration-preflight=" + resolved.Service.IntegrationPreflight
 					baseKey, err = buildIntegrationTaskCacheKey(resolved.Service, node.Task, cacheCommand, childEnv)
 				} else {
@@ -245,9 +302,11 @@ func (e taskExecutor) execute(ctx context.Context, graph *taskGraph, opts TaskRu
 				depKeys = append(depKeys, key)
 			}
 			readyTasks = append(readyTasks, readyTask{
-				resolved: resolved,
-				cacheKey: composeExecutionCacheKey(baseKey, depKeys),
-				env:      childEnv,
+				resolved:           resolved,
+				cacheKey:           composeExecutionCacheKey(baseKey, depKeys),
+				env:                childEnv,
+				args:               commandArgs,
+				pythonSourceDigest: pythonSourceDigest,
 			})
 		}
 
@@ -377,12 +436,21 @@ func (e taskExecutor) runNode(ctx context.Context, task readyTask, opts TaskRunO
 		}
 	}
 
-	if err := runTaskCommandWithArgs(ctx, printer, task.resolved.Service, node, cmdString, task.resolved.CommandArgs, stdoutWriter, stderrWriter, opts, task.env); err != nil {
+	if err := runTaskCommandWithArgs(ctx, printer, task.resolved.Service, node, cmdString, task.args, stdoutWriter, stderrWriter, opts, task.env); err != nil {
 		e.replayTaskTranscript(stdoutCapture, stderrCapture, opts.Progress)
 		return TaskRunResult{Node: node, Status: TaskStatusFailed, Err: err}
 	}
 
 	if usesCache {
+		if task.resolved.Service.Archetype == "python" {
+			post, err := pythonWorkspaceSourceDigest(opts.PythonPrepared.Workspace)
+			if err != nil {
+				return TaskRunResult{Node: node, Status: TaskStatusFailed, Err: fmt.Errorf("could not verify Python inputs after phase: %w", err)}
+			}
+			if post != task.pythonSourceDigest {
+				return TaskRunResult{Node: node, Status: TaskStatusSucceeded}
+			}
+		}
 		storeErr := e.cache.store(taskCacheEntry{
 			Key:       cacheKey,
 			Service:   node.Service,
@@ -397,6 +465,37 @@ func (e taskExecutor) runNode(ctx context.Context, task readyTask, opts TaskRunO
 	}
 
 	return TaskRunResult{Node: node, Status: TaskStatusSucceeded}
+}
+
+func pythonMemberForService(ws *pythonworkspace.Workspace, name string) (pythonworkspace.Member, bool) {
+	for _, member := range ws.Configured {
+		if member.ServiceName == name {
+			return member, true
+		}
+	}
+	return pythonworkspace.Member{}, false
+}
+
+func pythonPhaseArgs(task TaskName, packageName string, files []string) []string {
+	args := []string{"run", "--project", ".", "--no-sync", "--package", packageName, "python", "-m"}
+	switch task {
+	case TaskFix:
+		return append(args, "ruff", "check", "--fix", "--no-unsafe-fixes", ".")
+	case TaskFormat:
+		args = append(args, "ruff", "format", "--")
+		if len(files) == 0 {
+			return append(args, ".")
+		}
+		return append(args, files...)
+	case TaskLint:
+		return append(args, "ruff", "check", ".")
+	case TaskTypecheck:
+		return append(args, "ty", "check", ".")
+	case TaskTest:
+		return append(args, "pytest", ".")
+	default:
+		return args
+	}
 }
 
 func runIntegrationPreflight(ctx context.Context, svc Service, node TaskNode, command string, env []string, printer output.Printer) error {

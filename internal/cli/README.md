@@ -11,6 +11,31 @@
 - `tasks/`: orchestrated task engine (`build|lint|typecheck|test|audit|package|deploy`).
 - `impact/`: change detection and check planning.
 
+## Python uv workspace checks
+
+Python `service` and `package` members in one repository-root uv workspace
+support `fix`, `format`, `lint`, `typecheck`, and `test`. `mono check` performs
+one locked all-packages sync at the workspace root before the selected phases;
+uv installs the root and member default dependency groups. Declare Ruff, ty,
+and pytest in those default groups and commit the lockfile. Mono does not add
+tools or update the lock implicitly.
+
+Direct Python task commands use the shared `.venv` prepared by `mono check`.
+They validate that environment and runtime, then launch each
+member from its own directory with `uv run --no-sync --package <project-name>`;
+they do not sync on their own. Python tasks use the project interpreter's
+modules (`ruff`, `ty`, and `pytest`), so global executables do not affect which
+tool runs. The task cache fingerprints the shared workspace inputs and runtime;
+stable fix/format runs can hit cache, while edits suppress storage of the
+pre-edit key. Use `--no-cache` when state outside the fingerprint may affect a
+result. Shared root lock/config changes and workspace member manifest changes select
+all configured Python members, including reverse dependents; `mono status` shows
+the same impact selection without invoking uv. Shared inputs do not add format
+file operands. `mono doctor` checks uv on every run, prepares a declared root
+workspace once (including when no Python member is configured), then probes the
+interpreter, Ruff, ty, and pytest in each configured member. Missing tools must
+be declared in project default dependency groups and explicitly locked.
+
 ## Output Conventions
 
 - Use `internal/cli/output` for human-facing command output.

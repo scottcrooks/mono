@@ -1,7 +1,10 @@
 package impact
 
 import (
+	"os"
 	"path/filepath"
+
+	"github.com/scottcrooks/mono/internal/cli/pythonworkspace"
 	"reflect"
 	"strings"
 	"testing"
@@ -108,6 +111,31 @@ func TestChangedFilesIncludesUntrackedFiles(t *testing.T) {
 	want := []string{"apps/web/new_local_file.txt", "libs/lib/lib.go"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected changed files: got %v, want %v", got, want)
+	}
+}
+
+func TestChangedFilesPreservesGitPathBytes(t *testing.T) {
+	repo := initImpactRepoWithFeatureChange(t)
+	withWorkingDir(t, repo)
+	wantPaths := []string{"apps/api/ends with space .py", "apps/api/line\nbreak.py", "apps/api/name -> target.py"}
+	for _, name := range wantPaths {
+		writeFile(t, repo, name, "pass\n")
+	}
+	got, err := changedFiles("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range wantPaths {
+		found := false
+		for _, actual := range got {
+			if actual == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("changed files %q omitted exact Git path %q", got, want)
+		}
 	}
 }
 
@@ -309,5 +337,106 @@ func TestBuildChangedFilesByService(t *testing.T) {
 		"lib": []string{"lib.go"},
 	}) {
 		t.Fatalf("unexpected changed files by service: %+v", filesByService)
+	}
+}
+
+func TestPythonImpactSharedInputsSeedConfiguredMembersWithoutChangingOwnership(t *testing.T) {
+	repo := initTestGitRepo(t)
+	writeFile(t, repo, "services.yaml", `services:
+  - name: py-lib
+    path: libs/common
+    kind: package
+    archetype: python
+  - name: py-api
+    path: apps/api
+    kind: service
+    archetype: python
+    depends: [py-lib]
+  - name: go-tool
+    path: tools/go
+    kind: service
+    archetype: go
+`)
+	writeFile(t, repo, "pyproject.toml", "[tool.uv.workspace]\nmembers = ['apps/*', 'libs/*']\n")
+	writeFile(t, repo, "uv.lock", "version = 1\n")
+	writeFile(t, repo, "apps/api/pyproject.toml", "[project]\nname='api'\n")
+	writeFile(t, repo, "libs/common/pyproject.toml", "[project]\nname='common'\n")
+	writeFile(t, repo, "unconfigured/pyproject.toml", "[project]\nname='extra'\n")
+	writeFile(t, repo, "tools/go/main.go", "package main\n")
+	gitRun(t, repo, "add", ".")
+	gitRun(t, repo, "commit", "-m", "initial")
+	gitRun(t, repo, "checkout", "-b", "feature/python-impact")
+	writeFile(t, repo, "uv.lock", "version = 1\n# changed\n")
+	gitRun(t, repo, "add", "uv.lock")
+	gitRun(t, repo, "commit", "-m", "change shared lock")
+	withWorkingDir(t, repo)
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := BuildImpactReport(cfg, "main", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Changed) != 0 {
+		t.Fatalf("shared root input changed ownership report: %v", report.Changed)
+	}
+	if !reflect.DeepEqual(report.Impacted, []string{"py-api", "py-lib"}) {
+		t.Fatalf("shared root input impacted=%v", report.Impacted)
+	}
+	if targets, err := BuildChangedFilesByService(cfg, "main"); err != nil || len(targets) != 0 {
+		t.Fatalf("shared root input populated format targets: %v, %v", targets, err)
+	}
+}
+
+func TestPythonImpactManifestGlobAndMalformedRootFallback(t *testing.T) {
+	cfg := &Config{Services: []Service{
+		{Name: "configured", Path: "apps/configured", Archetype: "python"},
+		{Name: "other", Path: "libs/other", Archetype: "python"},
+		{Name: "excluded", Path: "excluded/py", Archetype: "python"},
+	}}
+	root := t.TempDir()
+	writeFile(t, root, "pyproject.toml", "[tool.uv.workspace]\nmembers=['apps/*', 'libs/**']\nexclude=['excluded/**']\n")
+	for _, tc := range []struct {
+		file string
+		want []string
+	}{
+		{"uv.lock", []string{"configured", "excluded", "other"}},
+		{"pyproject.toml", []string{"configured", "excluded", "other"}},
+		{"uv.toml", []string{"configured", "excluded", "other"}},
+		{".python-version", []string{"configured", "excluded", "other"}},
+		{"ruff.toml", []string{"configured", "excluded", "other"}},
+		{".ruff.toml", []string{"configured", "excluded", "other"}},
+		{"ty.toml", []string{"configured", "excluded", "other"}},
+		{"pytest.ini", []string{"configured", "excluded", "other"}},
+		{".pytest.ini", []string{"configured", "excluded", "other"}},
+		{"tox.ini", []string{"configured", "excluded", "other"}},
+		{"setup.cfg", []string{"configured", "excluded", "other"}},
+		{"apps/deleted/pyproject.toml", []string{"configured", "excluded", "other"}},
+		{"libs/nested/other/pyproject.toml", []string{"configured", "excluded", "other"}},
+		{"excluded/py/pyproject.toml", []string{"configured", "excluded", "other"}},
+		{"excluded/unconfigured/pyproject.toml", []string{}},
+		{"apps/configured/pyproject.toml", []string{"configured", "excluded", "other"}},
+	} {
+		got := pythonworkspace.SharedInputSeeds(root, cfg.Services, []string{tc.file})
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("SharedInputSeeds(%q)=%v want %v", tc.file, got, tc.want)
+		}
+	}
+	for _, manifest := range []string{"missing", "not valid [toml"} {
+		if manifest != "missing" {
+			writeFile(t, root, "pyproject.toml", manifest)
+		} else if err := os.Remove(filepath.Join(root, "pyproject.toml")); err != nil {
+			t.Fatal(err)
+		}
+		got := pythonworkspace.SharedInputSeeds(root, cfg.Services, []string{"uv.lock", "apps/configured/pyproject.toml", "libs/unknown/pyproject.toml"})
+		if !reflect.DeepEqual(got, []string{"configured", "excluded", "other"}) {
+			t.Errorf("malformed/missing root fallback=%v", got)
+		}
+		got = pythonworkspace.SharedInputSeeds(root, cfg.Services, []string{"libs/unknown/pyproject.toml"})
+		if !reflect.DeepEqual(got, []string{"configured", "excluded", "other"}) {
+			t.Errorf("malformed/missing root did not seed all configured members for unrecognized manifest: %v", got)
+		}
 	}
 }

@@ -36,6 +36,14 @@ var goTaskTemplate = archetypeTemplate{
 }
 
 var taskTemplates = map[string]archetypeTemplate{
+	"python": {
+		serviceTasks: map[TaskName]string{
+			TaskFix: "uv", TaskFormat: "uv", TaskLint: "uv", TaskTypecheck: "uv", TaskTest: "uv",
+		},
+		packageTasks: map[TaskName]string{
+			TaskFix: "uv", TaskFormat: "uv", TaskLint: "uv", TaskTypecheck: "uv", TaskTest: "uv",
+		},
+	},
 	"go":     goTaskTemplate,
 	"go-tui": goTaskTemplate,
 	"react": {

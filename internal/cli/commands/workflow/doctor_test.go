@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/scottcrooks/mono/internal/cli/core"
+	"github.com/scottcrooks/mono/internal/cli/output"
 )
 
 func TestValidateManifestForDoctorSuccess(t *testing.T) {
@@ -624,4 +625,153 @@ func gitLocalConfig(t *testing.T, repo, key string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(output))
+}
+
+func TestDoctorPythonReadinessRunsOneSetupAndFourMemberProbes(t *testing.T) {
+	repo := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "bin")
+	log := filepath.Join(t.TempDir(), "uv.log")
+	mustMkdirAll(t, bin)
+	mustWrite(t, filepath.Join(repo, "pyproject.toml"), "[tool.uv.workspace]\nmembers=['apps/*']\n")
+	mustWrite(t, filepath.Join(repo, "uv.lock"), "version=1\n")
+	mustMkdirAll(t, filepath.Join(repo, "apps", "api"))
+	mustWrite(t, filepath.Join(repo, "apps", "api", "pyproject.toml"), "[project]\nname='acme-api'\n")
+	mustWrite(t, filepath.Join(bin, "uv"), `#!/bin/sh
+printf '%s|%s\n' "$PWD" "$*" >> "$UV_LOG"
+if [ "$1" = "--version" ]; then echo 'uv 0.14.0'; exit 0; fi
+if [ "$1" = "sync" ]; then mkdir -p .venv/bin; exit 0; fi
+case "$*" in
+  *'python -c'*) printf '{"python_version":"3.9.6","implementation":"cpython","cache_tag":"cpython-39","executable":"%s/.venv/bin/python","platform":"Darwin","machine":"arm64"}\n' "$PWD" ;;
+  *) exit 0 ;;
+esac
+`)
+	if err := os.Chmod(filepath.Join(bin, "uv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("UV_LOG", log)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	withDoctorWorkingDir(t, repo)
+
+	var rendered bytes.Buffer
+	failures := checkDoctorPythonReadiness(output.NewPrinter(&rendered, &rendered), &core.Config{Services: []core.Service{{Name: "api", Path: "apps/api", Kind: "service", Archetype: "python"}}}, "uv 0.14.0", nil)
+	if len(failures) != 0 {
+		t.Fatalf("unexpected Doctor Python failures: %+v; output=%s", failures, rendered.String())
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("uv calls=%q, expected one sync, one runtime and four tool probes", lines)
+	}
+	if !strings.Contains(lines[0], "sync --project . --locked --all-packages") {
+		t.Fatalf("missing locked all-packages sync: %q", lines[0])
+	}
+	for _, tool := range []string{"python --version", "python -m ruff --version", "python -m ty --version", "python -m pytest --version"} {
+		found := false
+		for _, line := range lines[2:] {
+			if strings.Contains(line, "--package acme-api "+tool) {
+				found = true
+				if !strings.Contains(line, filepath.Join(repo, "apps", "api")) {
+					t.Fatalf("probe %q ran outside member cwd: %q", tool, line)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("missing %q probe in %q", tool, lines)
+		}
+	}
+}
+
+func TestDoctorPythonReadinessContinuesAfterProbeFailure(t *testing.T) {
+	repo := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "bin")
+	log := filepath.Join(t.TempDir(), "uv.log")
+	mustMkdirAll(t, bin)
+	mustWrite(t, filepath.Join(repo, "pyproject.toml"), "[tool.uv.workspace]\nmembers=['apps/*']\n")
+	mustWrite(t, filepath.Join(repo, "uv.lock"), "version=1\n")
+	mustMkdirAll(t, filepath.Join(repo, "apps", "api"))
+	mustWrite(t, filepath.Join(repo, "apps", "api", "pyproject.toml"), "[project]\nname='api'\n")
+	mustWrite(t, filepath.Join(bin, "uv"), `#!/bin/sh
+printf '%s\n' "$*" >> "$UV_LOG"
+if [ "$1" = "--version" ]; then echo 'uv 0.14.0'; exit 0; fi
+if [ "$1" = "sync" ]; then mkdir -p .venv/bin; exit 0; fi
+case "$*" in *'python -c'*) printf '{"python_version":"3.9.6","implementation":"cpython","cache_tag":"cpython-39","executable":"%s/.venv/bin/python","platform":"Darwin","machine":"arm64"}\n' "$PWD" ;; *'-m ty'*) echo 'ty missing' >&2; exit 1 ;; esac
+`)
+	if err := os.Chmod(filepath.Join(bin, "uv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("UV_LOG", log)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	withDoctorWorkingDir(t, repo)
+	failures := checkDoctorPythonReadiness(output.DefaultPrinter(), &core.Config{Services: []core.Service{{Name: "api", Path: "apps/api", Kind: "service", Archetype: "python"}}}, "uv 0.14.0", nil)
+	if len(failures) != 1 || !strings.Contains(failures[0].message, "ty missing") {
+		t.Fatalf("unexpected failures: %+v", failures)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(calls), "--package api"); got != 4 {
+		t.Fatalf("expected all four member probes to run, got %d calls: %s", got, calls)
+	}
+}
+
+func TestDoctorPythonReadinessRequiresWorkspaceForConfiguredMembers(t *testing.T) {
+	repo := t.TempDir()
+	withDoctorWorkingDir(t, repo)
+	failures := checkDoctorPythonReadiness(output.DefaultPrinter(), &core.Config{Services: []core.Service{{Name: "api", Path: "apps/api", Kind: "service", Archetype: "python"}}}, "uv 0.14.0", nil)
+	if len(failures) != 1 || !strings.Contains(failures[0].message, "repository-root uv workspace") {
+		t.Fatalf("unexpected workspace diagnostic: %+v", failures)
+	}
+}
+
+func withDoctorWorkingDir(t *testing.T, dir string) {
+	t.Helper()
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(previous); err != nil {
+			t.Fatalf("restore cwd: %v", err)
+		}
+	})
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("change cwd: %v", err)
+	}
+}
+
+func TestDoctorRunChecksUVWithoutServicesManifest(t *testing.T) {
+	repo := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "bin")
+	mustMkdirAll(t, bin)
+	log := filepath.Join(t.TempDir(), "uv.log")
+	for name, body := range map[string]string{
+		"go":   "#!/bin/sh\necho 'go version go1.25.0 darwin/arm64'\n",
+		"node": "#!/bin/sh\necho v22.16.0\n",
+		"pnpm": "#!/bin/sh\necho 10.0.0\n",
+		"git":  "#!/bin/sh\nexit 1\n",
+		"uv":   "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$UV_LOG\"\necho 'uv 0.14.0'\n",
+	} {
+		path := filepath.Join(bin, name)
+		mustWrite(t, path, body)
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("UV_LOG", log)
+	t.Setenv("PATH", bin)
+	withDoctorWorkingDir(t, repo)
+	if err := (&doctorCommand{}).Run([]string{"mono", "doctor"}); err != nil {
+		t.Fatalf("Doctor without services manifest failed: %v", err)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(calls)) != "--version" {
+		t.Fatalf("unconditional uv check calls=%q", calls)
+	}
 }

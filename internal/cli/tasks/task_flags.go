@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/scottcrooks/mono/internal/cli/pythonworkspace"
 )
 
 type TaskRunOptions struct {
@@ -25,6 +27,7 @@ type TaskRunOptions struct {
 	ContinueOnFailure bool
 	Progress          *TaskProgressSession
 	PreparedRun       *PreparedTaskRun
+	PythonPrepared    *pythonworkspace.Prepared
 	progressIDs       map[TaskNode]string
 }
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/scottcrooks/mono/internal/cli/output"
+	"github.com/scottcrooks/mono/internal/cli/pythonworkspace"
 	"github.com/scottcrooks/mono/internal/cli/selection"
 	"github.com/scottcrooks/mono/internal/cli/tasks"
 )
@@ -70,6 +71,25 @@ func (c *checkCLICommand) Run(args []string) error {
 	}
 	if len(installResults) > 0 {
 		printDependencyInstallSummary(installResults)
+	}
+	selectedPython := false
+	for _, name := range targetServices {
+		for _, svc := range cfg.Services {
+			if svc.Name == name && svc.Archetype == "python" {
+				selectedPython = true
+			}
+		}
+	}
+	if selectedPython {
+		ws, discoverErr := pythonworkspace.Discover(".", cfg.Services)
+		if discoverErr != nil {
+			return fmt.Errorf("preparing Python workspace: %w", discoverErr)
+		}
+		preparedPython, probeErr := pythonworkspace.Probe(opts.Context, ws)
+		if probeErr != nil {
+			return fmt.Errorf("preparing Python runtime: %w", probeErr)
+		}
+		opts.PythonPrepared = preparedPython
 	}
 
 	formatTargets, err := buildChangedFilesByService(cfg, baseRef)
