@@ -443,3 +443,67 @@ func TestRunDependencyInstallsProgressClearsForFailureReplay(t *testing.T) {
 		t.Fatalf("progress line was not terminated on close: %q", progressOutput.String())
 	}
 }
+
+func TestPythonDependencyInstallTargetIsOneLockedRootSync(t *testing.T) {
+	repo := t.TempDir()
+	withWorkingDir(t, repo)
+	writeFile(t, repo, "pyproject.toml", `[tool.uv.workspace]
+members=["apps/*", "libs/*"]`)
+	writeFile(t, repo, "uv.lock", "version=1\n")
+	writeFile(t, repo, filepath.Join("apps", "agent", "pyproject.toml"), "[project]\nname='acme-agent'\n")
+	writeFile(t, repo, filepath.Join("libs", "common", "pyproject.toml"), "[project]\nname='acme-common'\n")
+	cfg := &Config{Services: []Service{{Name: "agent-api", Kind: "service", Archetype: "python", Path: "apps/agent"}, {Name: "shared-core", Kind: "package", Archetype: "python", Path: "libs/common"}}}
+	targets, err := DependencyInstallTargetsForServices(cfg, []string{"agent-api", "shared-core"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 {
+		t.Fatalf("targets=%#v", targets)
+	}
+	target := targets[0]
+	canonicalRepo, _ := filepath.EvalSymlinks(repo)
+	if target.Archetype != "python" || target.Dir != canonicalRepo || target.Command != "uv sync --project . --locked --all-packages" || !reflect.DeepEqual(target.CommandArgs, []string{"sync", "--project", ".", "--locked", "--all-packages"}) || !reflect.DeepEqual(target.Services, []string{"agent-api", "shared-core"}) {
+		t.Fatalf("target=%#v", target)
+	}
+	if !strings.Contains(strings.Join(target.Environment, "\n"), "UV_PROJECT_ENVIRONMENT="+filepath.Join(canonicalRepo, ".venv")) {
+		t.Fatalf("missing workspace env: %v", target.Environment)
+	}
+}
+
+func TestPythonDependencyInstallRunsControlledLockedSync(t *testing.T) {
+	repo := t.TempDir()
+	withWorkingDir(t, repo)
+	writeFile(t, repo, "pyproject.toml", "[tool.uv.workspace]\nmembers=['apps/*']\n")
+	writeFile(t, repo, "uv.lock", "version=1\n")
+	writeFile(t, repo, filepath.Join("apps", "agent", "pyproject.toml"), "[project]\nname='acme-agent'\n")
+	bin := t.TempDir()
+	capture := filepath.Join(t.TempDir(), "uv-call")
+	writeFile(t, bin, "uv", "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s' \"$PWD\" \"$UV_PROJECT_ENVIRONMENT\" \"${UV_PROJECT-unset}\" \"${UV_NO_SYNC-unset}\" \"$UV_INDEX_URL\" \"$UV_CACHE_DIR\" > \"$UV_CAPTURE_PATH\"\nprintf ' <%s>' \"$@\" >> \"$UV_CAPTURE_PATH\"\n")
+	if err := os.Chmod(filepath.Join(bin, "uv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("UV_PROJECT", "/ambient/project")
+	t.Setenv("UV_NO_SYNC", "1")
+	t.Setenv("VIRTUAL_ENV", "/ambient/venv")
+	t.Setenv("UV_INDEX_URL", "https://index.example/simple")
+	t.Setenv("UV_CACHE_DIR", "/tmp/uv-cache")
+	t.Setenv("UV_CAPTURE_PATH", capture)
+	cfg := &Config{Services: []Service{{Name: "agent-api", Kind: "service", Archetype: "python", Path: "apps/agent"}}}
+	targets, err := DependencyInstallTargetsForServices(cfg, []string{"agent-api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := executeDependencyInstallCommand(context.Background(), targets[0], io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalRoot, _ := filepath.EvalSymlinks(repo)
+	want := canonicalRoot + "|" + filepath.Join(canonicalRoot, ".venv") + "|unset|unset|https://index.example/simple|/tmp/uv-cache <sync> <--project> <.> <--locked> <--all-packages>"
+	if string(got) != want {
+		t.Fatalf("uv invocation = %q, want %q", got, want)
+	}
+}

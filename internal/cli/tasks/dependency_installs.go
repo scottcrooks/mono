@@ -7,20 +7,24 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/scottcrooks/mono/internal/cli/core"
 	"github.com/scottcrooks/mono/internal/cli/output"
+	"github.com/scottcrooks/mono/internal/cli/pythonworkspace"
 	"gopkg.in/yaml.v3"
 )
 
 type DependencyInstallTarget struct {
-	Archetype string
-	Dir       string
-	Command   string
-	Services  []string
+	Archetype   string
+	Dir         string
+	Command     string
+	CommandArgs []string
+	Environment []string
+	Services    []string
 }
 
 type DependencyInstallResult struct {
@@ -38,6 +42,32 @@ func DependencyInstallTargetsForServices(cfg *Config, services []string) ([]Depe
 	}
 
 	targetsByKey := make(map[string]*DependencyInstallTarget)
+	selectedPython := false
+	for _, svc := range selected {
+		selectedPython = selectedPython || svc.Archetype == "python"
+	}
+	if selectedPython {
+		ws, err := pythonworkspace.Discover(".", cfg.Services)
+		if err != nil {
+			return nil, err
+		}
+		selectedNames := make(map[string]bool)
+		for _, svc := range selected {
+			if svc.Archetype == "python" {
+				selectedNames[svc.Name] = true
+			}
+		}
+		services := make([]string, 0, len(selectedNames))
+		for _, member := range ws.Configured {
+			if selectedNames[member.ServiceName] {
+				services = append(services, member.ServiceName)
+			}
+		}
+		sort.Strings(services)
+		target := DependencyInstallTarget{Archetype: "python", Dir: ws.RootDir, Command: "uv sync --project . --locked --all-packages", CommandArgs: []string{"sync", "--project", ".", "--locked", "--all-packages"}, Environment: pythonworkspace.ChildEnvironment(os.Environ(), ws.RootDir), Services: services}
+		key := filepath.Clean(target.Dir) + "\x00" + target.Command
+		targetsByKey[key] = &target
+	}
 	for _, svc := range selected {
 		target, ok, err := dependencyInstallTargetForService(svc)
 		if err != nil {
@@ -360,7 +390,13 @@ func findNearestRepoFileDir(startPath, filename string) (string, bool, error) {
 
 func executeDependencyInstallCommand(ctx context.Context, target DependencyInstallTarget, stdoutWriter, stderrWriter io.Writer) error {
 	parts := strings.Fields(target.Command)
-	cmd, err := commandFromParts(ctx, parts)
+	var cmd *exec.Cmd
+	var err error
+	if target.CommandArgs != nil {
+		cmd, err = commandFromParts(ctx, append([]string{"uv"}, target.CommandArgs...))
+	} else {
+		cmd, err = commandFromParts(ctx, parts)
+	}
 	if err != nil {
 		return err
 	}
@@ -370,7 +406,11 @@ func executeDependencyInstallCommand(ctx context.Context, target DependencyInsta
 		return err
 	}
 	cmd.Dir = absPath
-	cmd.Env = core.WithDefaultCI(cmd.Environ())
+	if target.Environment != nil {
+		cmd.Env = target.Environment
+	} else {
+		cmd.Env = core.WithDefaultCI(cmd.Environ())
+	}
 	if stdoutWriter == nil {
 		stdoutWriter = os.Stdout
 	}
@@ -382,6 +422,9 @@ func executeDependencyInstallCommand(ctx context.Context, target DependencyInsta
 	cmd.Stdin = os.Stdin
 
 	if err := cmd.Run(); err != nil {
+		if target.Archetype == "python" {
+			return fmt.Errorf("Python workspace locked sync `%s` failed in %s for %s: %w; run `uv lock` at the workspace root and commit the updated lockfile", target.Command, target.Dir, strings.Join(target.Services, ", "), err)
+		}
 		return fmt.Errorf("%s in %s: %w", target.Command, target.Dir, err)
 	}
 	return nil

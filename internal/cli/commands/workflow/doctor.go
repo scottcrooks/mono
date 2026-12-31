@@ -1,6 +1,8 @@
 package workflow
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/scottcrooks/mono/internal/cli/core"
 	"github.com/scottcrooks/mono/internal/cli/output"
+	"github.com/scottcrooks/mono/internal/cli/pythonworkspace"
 	"github.com/scottcrooks/mono/internal/cli/tasks"
 	"github.com/scottcrooks/mono/internal/cli/validation"
 )
@@ -46,6 +49,22 @@ func (c *doctorCommand) Run(_ []string) error {
 			exitCode: exitCode,
 		})
 	}
+
+	// uv is an unconditional prerequisite, including repositories without a
+	// services manifest or configured Python members.
+	uvVersion, uvErr := doctorUVVersion()
+	p.Summary("uv:")
+	if uvErr != nil {
+		p.StepErr("doctor", "uv is NOT installed or usable")
+		p.Summary("  Install from: https://docs.astral.sh/uv/getting-started/installation/")
+		recordFailure(fmt.Sprintf("uv is not installed or usable: %v", uvErr), uvErr)
+	} else {
+		p.Summary(uvVersion)
+		p.StepOK("doctor", "uv is installed")
+	}
+	p.Blank()
+
+	var pythonConfig *core.Config
 
 	// Check Go
 	goInstalled := false
@@ -181,6 +200,7 @@ func (c *doctorCommand) Run(_ []string) error {
 			p.StepErr("doctor", fmt.Sprintf("Failed to load services config: %v", err))
 			recordFailure(fmt.Sprintf("services config load failed: %v", err), err)
 		} else {
+			pythonConfig = cfg
 			if err := listServices(); err != nil {
 				p.StepErr("doctor", fmt.Sprintf("Failed to list services: %v", err))
 				recordFailure(fmt.Sprintf("service verification failed: %v", err), err)
@@ -202,7 +222,13 @@ func (c *doctorCommand) Run(_ []string) error {
 				}
 				p.Blank()
 				p.StepStart("doctor", "Installing service dependencies...")
-				installed, err := installServiceDependencies(cfg)
+				nonPythonCfg := &core.Config{}
+				for _, svc := range cfg.Services {
+					if svc.Archetype != "python" {
+						nonPythonCfg.Services = append(nonPythonCfg.Services, svc)
+					}
+				}
+				installed, err := installServiceDependencies(nonPythonCfg)
 				if err != nil {
 					p.StepErr("doctor", fmt.Sprintf("Failed to install service dependencies: %v", err))
 					recordFailure(fmt.Sprintf("service dependency installation failed: %v", err), err)
@@ -211,7 +237,7 @@ func (c *doctorCommand) Run(_ []string) error {
 				} else {
 					sort.Strings(installed)
 					for _, svc := range installed {
-						p.Summary(fmt.Sprintf("  Installed pnpm dependencies for %s", svc))
+						p.Summary(fmt.Sprintf("  Installed service dependencies for %s", svc))
 					}
 					p.StepOK("doctor", fmt.Sprintf("Installed service dependencies for %d service(s)", len(installed)))
 				}
@@ -219,6 +245,9 @@ func (c *doctorCommand) Run(_ []string) error {
 			}
 		}
 	}
+	p.Blank()
+
+	failures = append(failures, checkDoctorPythonReadiness(p, pythonConfig, uvVersion, uvErr)...)
 	p.Blank()
 
 	p.StepStart("doctor", "Installing git hooks...")
@@ -238,6 +267,98 @@ func (c *doctorCommand) Run(_ []string) error {
 	}
 
 	return finishDoctor(p, failures)
+}
+
+func doctorUVVersion() (string, error) {
+	cmd := pythonworkspace.UVCommand(context.Background(), []string{"--version"})
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("uv --version: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func checkDoctorPythonReadiness(p output.Printer, cfg *core.Config, uvVersion string, uvErr error) []doctorFailure {
+	var services []core.Service
+	if cfg != nil {
+		services = cfg.Services
+	}
+	configured := false
+	for _, svc := range services {
+		if svc.Archetype == "python" {
+			configured = true
+			break
+		}
+	}
+
+	p.Summary("Python uv workspace readiness:")
+	declared, err := pythonworkspace.RootWorkspaceDeclared(".")
+	if err != nil {
+		p.StepErr("doctor", err.Error())
+		return []doctorFailure{{message: err.Error(), exitCode: core.ExitCodeValidation}}
+	}
+	if !declared {
+		if configured {
+			message := "configured Python services require a repository-root uv workspace in pyproject.toml"
+			p.StepErr("doctor", message)
+			return []doctorFailure{{message: message, exitCode: core.ExitCodeValidation}}
+		}
+		p.StepWarn("doctor", "No root uv workspace or configured Python members; skipping Python setup")
+		return nil
+	}
+	if uvErr != nil {
+		message := "Python workspace setup and member probes are blocked because uv is unavailable"
+		p.StepWarn("doctor", message)
+		return nil
+	}
+	if cfg == nil {
+		cfg = &core.Config{}
+	}
+	ws, err := pythonworkspace.Discover(".", cfg.Services)
+	if err != nil {
+		p.StepErr("doctor", fmt.Sprintf("Python workspace discovery failed: %v", err))
+		return []doctorFailure{{message: fmt.Sprintf("Python workspace discovery failed: %v", err), exitCode: core.ExitCodeValidation}}
+	}
+	_, err = pythonworkspace.PrepareWithUVVersion(context.Background(), ws, uvVersion)
+	if err != nil {
+		message := fmt.Sprintf("Python workspace setup failed: %v", err)
+		p.StepErr("doctor", message)
+		p.Summary("  Python member probes are blocked until workspace setup succeeds")
+		return []doctorFailure{{message: message, exitCode: core.ExitCodeValidation}}
+	}
+
+	failures := make([]doctorFailure, 0)
+	probes := [][]string{
+		{"python", "--version"},
+		{"python", "-m", "ruff", "--version"},
+		{"python", "-m", "ty", "--version"},
+		{"python", "-m", "pytest", "--version"},
+	}
+	for _, member := range ws.Configured {
+		p.Summary(fmt.Sprintf("  %s (%s):", member.ServiceName, member.Project.Name))
+		for _, args := range probes {
+			fullArgs := append([]string{"run", "--project", ".", "--no-sync", "--package", member.Project.Name}, args...)
+			cmd := pythonworkspace.UVCommand(context.Background(), fullArgs)
+			cmd.Dir = member.Dir
+			cmd.Env = pythonworkspace.ChildEnvironment(os.Environ(), ws.RootDir)
+			var stderr bytes.Buffer
+			cmd.Stdout = io.Discard
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				message := fmt.Sprintf("Python probe failed for %s (%s), cwd %s, uv %s: %v: %s", member.ServiceName, member.Project.Name, member.Dir, strings.Join(fullArgs, " "), err, strings.TrimSpace(stderr.String()))
+				if len(args) >= 3 && args[1] == "-m" {
+					message += "; declare the tool in the root/member default dependency group, run `uv lock` at the workspace root and commit the updated lockfile, then rerun `mono doctor`"
+				}
+				p.StepErr("doctor", message)
+				failures = append(failures, doctorFailure{message: message, exitCode: core.ExitCodeValidation})
+			} else {
+				p.StepOK("doctor", fmt.Sprintf("%s: %s", member.ServiceName, strings.Join(args, " ")))
+			}
+		}
+	}
+	return failures
 }
 
 // finishDoctor prints the failure summary, or the ready message when there are none.

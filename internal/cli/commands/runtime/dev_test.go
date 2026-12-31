@@ -316,6 +316,11 @@ func devEnvironmentFixture(t *testing.T) (string, []Service) {
 
 func assertDevEnvironmentReport(t *testing.T, path, dir, name string) {
 	t.Helper()
+	canonicalDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir = canonicalDir
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

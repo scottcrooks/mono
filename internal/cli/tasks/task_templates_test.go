@@ -208,3 +208,16 @@ func TestReactIntegrationCommandIsNonInteractive(t *testing.T) {
 		t.Fatalf("unexpected integration command: got %q want %q", got, want)
 	}
 }
+
+func TestPythonSupportsOnlyFiveMemberCheckTasks(t *testing.T) {
+	t.Parallel()
+	allowed := map[TaskName]bool{TaskFix: true, TaskFormat: true, TaskLint: true, TaskTypecheck: true, TaskTest: true}
+	for _, kind := range []string{"service", "package"} {
+		for _, task := range []TaskName{TaskBuild, TaskFix, TaskFormat, TaskLint, TaskTypecheck, TaskTest, TaskAudit, TaskPackage, TaskDeploy} {
+			_, supported, _ := TaskCommandForService(Service{Kind: kind, Archetype: "python"}, task)
+			if supported != allowed[task] {
+				t.Fatalf("Python %s/%s support = %v, want %v", kind, task, supported, allowed[task])
+			}
+		}
+	}
+}

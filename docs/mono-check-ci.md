@@ -91,3 +91,19 @@ pipeline {
 ```
 
 For a job where no Go test task is selected, choose an explicit policy for the empty result set. To accept it, set `allowEmptyResults: true`; otherwise Jenkins will report missing results. The `mono check` exit status remains nonzero when a test or report generation fails.
+
+## Python uv workspace readiness
+
+Python service and package checks use one repository-root uv workspace. Keep the
+root `uv.lock` committed: `mono check` and `mono doctor` use locked all-packages
+sync and do not create or update the lock. Declare Ruff, ty, and pytest in the
+root or member default dependency groups. Doctor checks uv on every invocation,
+prepares a declared workspace even when no Python member is configured, and
+probes the Python interpreter and all three modules inside each configured
+member. A missing module must be added to project metadata and the lock updated
+explicitly before rerunning Doctor.
+
+Changes to the root lock, workspace manifest, shared tool settings, or any
+workspace member manifest select all configured Python members. `mono status`
+shows this selection without running uv, and these shared inputs do not add
+format file targets.
