@@ -627,15 +627,17 @@ func gitLocalConfig(t *testing.T, repo, key string) string {
 	return strings.TrimSpace(string(output))
 }
 
-func TestDoctorPythonReadinessRunsOneSetupAndFourMemberProbes(t *testing.T) {
+func TestDoctorPythonReadinessRunsOneSetupAndFourProbesPerMember(t *testing.T) {
 	repo := t.TempDir()
 	bin := filepath.Join(t.TempDir(), "bin")
 	log := filepath.Join(t.TempDir(), "uv.log")
 	mustMkdirAll(t, bin)
-	mustWrite(t, filepath.Join(repo, "pyproject.toml"), "[tool.uv.workspace]\nmembers=['apps/*']\n")
+	mustWrite(t, filepath.Join(repo, "pyproject.toml"), "[tool.uv.workspace]\nmembers=['apps/*', 'packages/*']\n")
 	mustWrite(t, filepath.Join(repo, "uv.lock"), "version=1\n")
 	mustMkdirAll(t, filepath.Join(repo, "apps", "api"))
 	mustWrite(t, filepath.Join(repo, "apps", "api", "pyproject.toml"), "[project]\nname='acme-api'\n")
+	mustMkdirAll(t, filepath.Join(repo, "packages", "shared"))
+	mustWrite(t, filepath.Join(repo, "packages", "shared", "pyproject.toml"), "[project]\nname='acme-shared'\n")
 	mustWrite(t, filepath.Join(bin, "uv"), `#!/bin/sh
 printf '%s|%s\n' "$PWD" "$*" >> "$UV_LOG"
 if [ "$1" = "--version" ]; then echo 'uv 0.14.0'; exit 0; fi
@@ -653,7 +655,11 @@ esac
 	withDoctorWorkingDir(t, repo)
 
 	var rendered bytes.Buffer
-	failures := checkDoctorPythonReadiness(output.NewPrinter(&rendered, &rendered), &core.Config{Services: []core.Service{{Name: "api", Path: "apps/api", Kind: "service", Archetype: "python"}}}, "uv 0.14.0", nil)
+	lockBefore, err := os.ReadFile(filepath.Join(repo, "uv.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	failures := checkDoctorPythonReadiness(output.NewPrinter(&rendered, &rendered), &core.Config{Services: []core.Service{{Name: "api", Path: "apps/api", Kind: "service", Archetype: "python"}, {Name: "shared", Path: "packages/shared", Kind: "package", Archetype: "python"}}}, "uv 0.14.0", nil)
 	if len(failures) != 0 {
 		t.Fatalf("unexpected Doctor Python failures: %+v; output=%s", failures, rendered.String())
 	}
@@ -662,25 +668,31 @@ esac
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
-	if len(lines) != 6 {
-		t.Fatalf("uv calls=%q, expected one sync, one runtime and four tool probes", lines)
+	if len(lines) != 10 {
+		t.Fatalf("uv calls=%q, expected one sync, one runtime and four probes per member", lines)
 	}
 	if !strings.Contains(lines[0], "sync --project . --locked --all-packages") {
 		t.Fatalf("missing locked all-packages sync: %q", lines[0])
 	}
-	for _, tool := range []string{"python --version", "python -m ruff --version", "python -m ty --version", "python -m pytest --version"} {
-		found := false
-		for _, line := range lines[2:] {
-			if strings.Contains(line, "--package acme-api "+tool) {
-				found = true
-				if !strings.Contains(line, filepath.Join(repo, "apps", "api")) {
-					t.Fatalf("probe %q ran outside member cwd: %q", tool, line)
+	for member, memberDir := range map[string]string{"acme-api": filepath.Join(repo, "apps", "api"), "acme-shared": filepath.Join(repo, "packages", "shared")} {
+		for _, tool := range []string{"python --version", "python -m ruff --version", "python -m ty --version", "python -m pytest --version"} {
+			found := false
+			for _, line := range lines[2:] {
+				if strings.Contains(line, "--package "+member+" "+tool) {
+					found = true
+					if !strings.Contains(line, memberDir) {
+						t.Fatalf("probe %q ran outside member cwd: %q", tool, line)
+					}
 				}
 			}
+			if !found {
+				t.Errorf("missing %q probe for %s in %q", tool, member, lines)
+			}
 		}
-		if !found {
-			t.Errorf("missing %q probe in %q", tool, lines)
-		}
+	}
+	lockAfter, err := os.ReadFile(filepath.Join(repo, "uv.lock"))
+	if err != nil || !bytes.Equal(lockBefore, lockAfter) {
+		t.Fatalf("Doctor changed lock: err=%v before=%q after=%q", err, lockBefore, lockAfter)
 	}
 }
 
@@ -689,15 +701,17 @@ func TestDoctorPythonReadinessContinuesAfterProbeFailure(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "bin")
 	log := filepath.Join(t.TempDir(), "uv.log")
 	mustMkdirAll(t, bin)
-	mustWrite(t, filepath.Join(repo, "pyproject.toml"), "[tool.uv.workspace]\nmembers=['apps/*']\n")
+	mustWrite(t, filepath.Join(repo, "pyproject.toml"), "[tool.uv.workspace]\nmembers=['apps/*', 'packages/*']\n")
 	mustWrite(t, filepath.Join(repo, "uv.lock"), "version=1\n")
 	mustMkdirAll(t, filepath.Join(repo, "apps", "api"))
 	mustWrite(t, filepath.Join(repo, "apps", "api", "pyproject.toml"), "[project]\nname='api'\n")
+	mustMkdirAll(t, filepath.Join(repo, "packages", "shared"))
+	mustWrite(t, filepath.Join(repo, "packages", "shared", "pyproject.toml"), "[project]\nname='shared'\n")
 	mustWrite(t, filepath.Join(bin, "uv"), `#!/bin/sh
 printf '%s\n' "$*" >> "$UV_LOG"
 if [ "$1" = "--version" ]; then echo 'uv 0.14.0'; exit 0; fi
 if [ "$1" = "sync" ]; then mkdir -p .venv/bin; exit 0; fi
-case "$*" in *'python -c'*) printf '{"python_version":"3.9.6","implementation":"cpython","cache_tag":"cpython-39","executable":"%s/.venv/bin/python","platform":"Darwin","machine":"arm64"}\n' "$PWD" ;; *'-m ty'*) echo 'ty missing' >&2; exit 1 ;; esac
+case "$*" in *'python -c'*) printf '{"python_version":"3.9.6","implementation":"cpython","cache_tag":"cpython-39","executable":"%s/.venv/bin/python","platform":"Darwin","machine":"arm64"}\n' "$PWD" ;; *'--package api'*'-m ty'*) echo 'ty missing' >&2; exit 1 ;; esac
 `)
 	if err := os.Chmod(filepath.Join(bin, "uv"), 0o755); err != nil {
 		t.Fatal(err)
@@ -705,7 +719,7 @@ case "$*" in *'python -c'*) printf '{"python_version":"3.9.6","implementation":"
 	t.Setenv("UV_LOG", log)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	withDoctorWorkingDir(t, repo)
-	failures := checkDoctorPythonReadiness(output.DefaultPrinter(), &core.Config{Services: []core.Service{{Name: "api", Path: "apps/api", Kind: "service", Archetype: "python"}}}, "uv 0.14.0", nil)
+	failures := checkDoctorPythonReadiness(output.DefaultPrinter(), &core.Config{Services: []core.Service{{Name: "api", Path: "apps/api", Kind: "service", Archetype: "python"}, {Name: "shared", Path: "packages/shared", Kind: "package", Archetype: "python"}}}, "uv 0.14.0", nil)
 	if len(failures) != 1 || !strings.Contains(failures[0].message, "ty missing") {
 		t.Fatalf("unexpected failures: %+v", failures)
 	}
@@ -713,8 +727,10 @@ case "$*" in *'python -c'*) printf '{"python_version":"3.9.6","implementation":"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Count(string(calls), "--package api"); got != 4 {
-		t.Fatalf("expected all four member probes to run, got %d calls: %s", got, calls)
+	for member, want := range map[string]int{"api": 4, "shared": 4} {
+		if got := strings.Count(string(calls), "--package "+member+" "); got != want {
+			t.Errorf("expected all four probes for %s, got %d calls: %s", member, got, calls)
+		}
 	}
 }
 
@@ -743,17 +759,19 @@ func withDoctorWorkingDir(t *testing.T, dir string) {
 	}
 }
 
-func TestDoctorRunChecksUVWithoutServicesManifest(t *testing.T) {
+func TestDoctorRunWithoutServicesManifestSkipsLanguageSetup(t *testing.T) {
 	repo := t.TempDir()
 	bin := filepath.Join(t.TempDir(), "bin")
 	mustMkdirAll(t, bin)
-	log := filepath.Join(t.TempDir(), "uv.log")
+	log := filepath.Join(t.TempDir(), "commands.log")
 	for name, body := range map[string]string{
-		"go":   "#!/bin/sh\necho 'go version go1.25.0 darwin/arm64'\n",
-		"node": "#!/bin/sh\necho v22.16.0\n",
-		"pnpm": "#!/bin/sh\necho 10.0.0\n",
-		"git":  "#!/bin/sh\nexit 1\n",
-		"uv":   "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$UV_LOG\"\necho 'uv 0.14.0'\n",
+		"go":      "#!/bin/sh\nprintf 'go %s\\n' \"$*\" >> \"$DOCTOR_LOG\"\nexit 0\n",
+		"node":    "#!/bin/sh\nprintf 'node %s\\n' \"$*\" >> \"$DOCTOR_LOG\"\nexit 0\n",
+		"pnpm":    "#!/bin/sh\nprintf 'pnpm %s\\n' \"$*\" >> \"$DOCTOR_LOG\"\nexit 0\n",
+		"npm":     "#!/bin/sh\nprintf 'npm %s\\n' \"$*\" >> \"$DOCTOR_LOG\"\nexit 0\n",
+		"kubectl": "#!/bin/sh\nprintf 'kubectl %s\\n' \"$*\" >> \"$DOCTOR_LOG\"\nexit 0\n",
+		"git":     "#!/bin/sh\nprintf 'git %s\\n' \"$*\" >> \"$DOCTOR_LOG\"\nexit 1\n",
+		"uv":      "#!/bin/sh\nprintf 'uv %s\\n' \"$*\" >> \"$DOCTOR_LOG\"\nexit 0\n",
 	} {
 		path := filepath.Join(bin, name)
 		mustWrite(t, path, body)
@@ -761,9 +779,14 @@ func TestDoctorRunChecksUVWithoutServicesManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("UV_LOG", log)
+	t.Setenv("DOCTOR_LOG", log)
 	t.Setenv("PATH", bin)
 	withDoctorWorkingDir(t, repo)
+	mustWrite(t, filepath.Join(repo, "go.mod"), "module unused\n")
+	mustWrite(t, filepath.Join(repo, "package.json"), "{}\n")
+	mustWrite(t, filepath.Join(repo, "pnpm-workspace.yaml"), "packages: []\n")
+	mustWrite(t, filepath.Join(repo, "pyproject.toml"), "invalid python metadata\n")
+	mustWrite(t, filepath.Join(repo, "uv.lock"), "bad lock\n")
 	if err := (&doctorCommand{}).Run([]string{"mono", "doctor"}); err != nil {
 		t.Fatalf("Doctor without services manifest failed: %v", err)
 	}
@@ -771,7 +794,63 @@ func TestDoctorRunChecksUVWithoutServicesManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(calls)) != "--version" {
-		t.Fatalf("unconditional uv check calls=%q", calls)
+	for _, forbidden := range []string{"go ", "node ", "pnpm ", "npm ", "uv "} {
+		if strings.Contains(string(calls), forbidden) {
+			t.Errorf("unexpected language setup %q in %s", forbidden, calls)
+		}
+	}
+	for _, required := range []string{"kubectl version --client", "git rev-parse --is-inside-work-tree"} {
+		if !strings.Contains(string(calls), required) {
+			t.Errorf("missing independent command %q in %s", required, calls)
+		}
+	}
+}
+
+func TestDeclaredDoctorFamilies(t *testing.T) {
+	cases := []struct {
+		archetype                    string
+		wantGo, wantNode, wantPython bool
+	}{
+		{"go", true, false, false}, {"go-tui", true, false, false},
+		{"react", false, true, false}, {"ts-node", false, true, false},
+		{"ts-lib", false, true, false}, {"ts-ink", false, true, false},
+		{"python", false, false, true}, {"unknown", false, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.archetype, func(t *testing.T) {
+			gotGo, gotNode, gotPython := declaredDoctorFamilies(&core.Config{Services: []core.Service{{Kind: "package", Archetype: tc.archetype}}})
+			if gotGo != tc.wantGo || gotNode != tc.wantNode || gotPython != tc.wantPython {
+				t.Fatalf("declaredDoctorFamilies(%q) = (%t,%t,%t), want (%t,%t,%t)", tc.archetype, gotGo, gotNode, gotPython, tc.wantGo, tc.wantNode, tc.wantPython)
+			}
+		})
+	}
+	if goRequired, nodeRequired, pythonRequired := declaredDoctorFamilies(&core.Config{}); goRequired || nodeRequired || pythonRequired {
+		t.Fatalf("empty service list selected families: %t %t %t", goRequired, nodeRequired, pythonRequired)
+	}
+}
+
+func TestLoadDoctorConfigDistinguishesAbsentEmptyAndInvalid(t *testing.T) {
+	repo := t.TempDir()
+	withDoctorWorkingDir(t, repo)
+	if cfg, present, err := loadDoctorConfig("services.yaml"); err != nil || present || cfg != nil {
+		t.Fatalf("absent manifest = (%v,%t,%v), want (nil,false,nil)", cfg, present, err)
+	}
+	mustWrite(t, filepath.Join(repo, "services.yaml"), "services: []\n")
+	cfg, present, err := loadDoctorConfig("services.yaml")
+	if err != nil || !present || cfg == nil || len(cfg.Services) != 0 {
+		t.Fatalf("empty manifest = (%v,%t,%v), want loaded empty config", cfg, present, err)
+	}
+	mustWrite(t, filepath.Join(repo, "services.yaml"), "services: [\n")
+	if cfg, present, err := loadDoctorConfig("services.yaml"); err == nil || !present || cfg != nil {
+		t.Fatalf("invalid manifest = (%v,%t,%v), want present parse error", cfg, present, err)
+	}
+	if err := os.Remove(filepath.Join(repo, "services.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(repo, "services.yaml"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, present, err := loadDoctorConfig("services.yaml"); err == nil || !present || cfg != nil {
+		t.Fatalf("directory manifest = (%v,%t,%v), want present read error", cfg, present, err)
 	}
 }

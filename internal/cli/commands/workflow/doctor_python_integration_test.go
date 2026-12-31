@@ -63,19 +63,21 @@ dev = ["ruff==0.14.14", "ty==0.0.14", "pytest==8.4.2"]
 	}
 	withDoctorWorkingDir(t, repo)
 
-	// Doctor must prepare a declared root workspace even with no configured
-	// Python member. This first invocation also establishes the shared .venv.
+	// Without Python declarations Doctor must not inspect or prepare the workspace.
 	if failures := checkDoctorPythonReadiness(output.DefaultPrinter(), &core.Config{}, versionOutput(t, uv), nil); len(failures) != 0 {
-		t.Fatalf("zero-config real Doctor readiness failed: %+v", failures)
+		t.Fatalf("empty-config real Doctor readiness failed: %+v", failures)
 	}
-	if info, err := os.Stat(filepath.Join(repo, ".venv")); err != nil || !info.IsDir() {
-		t.Fatalf("zero-config Doctor did not prepare .venv: %v", err)
+	if _, err := os.Stat(filepath.Join(repo, ".venv")); !os.IsNotExist(err) {
+		t.Fatalf("empty-config Doctor prepared .venv: %v", err)
 	}
 
 	var rendered bytes.Buffer
 	failures := checkDoctorPythonReadiness(output.NewPrinter(&rendered, &rendered), &core.Config{Services: []core.Service{{Name: "api", Path: "apps/api", Kind: "service", Archetype: "python"}}}, versionOutput(t, uv), nil)
 	if len(failures) != 0 {
 		t.Fatalf("real member probes failed: %+v\n%s", failures, rendered.String())
+	}
+	if info, err := os.Stat(filepath.Join(repo, ".venv")); err != nil || !info.IsDir() {
+		t.Fatalf("configured Doctor did not prepare .venv: %v", err)
 	}
 	lockAfter, err := os.ReadFile(filepath.Join(repo, "uv.lock"))
 	if err != nil {
