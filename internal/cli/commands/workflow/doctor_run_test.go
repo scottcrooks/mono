@@ -362,3 +362,37 @@ func TestDoctorRunRejectsPresentInvalidManifestAndContinuesIndependentChecks(t *
 		}
 	})
 }
+
+func TestDoctorRunMissingOwnerStillChecksDeclaredPython(t *testing.T) {
+	for name, owner := range map[string]string{"missing": "", "mapping": "    owner: {team: platform}\n", "sequence": "    owner:\n      - platform\n"} {
+		t.Run(name, func(t *testing.T) {
+			repo, _, log := doctorRunFixture(t)
+			for _, member := range []struct{ name, path string }{{"core", "packages/core"}, {"tools", "packages/tools"}} {
+				memberDir := filepath.Join(repo, member.path)
+				mustMkdirAll(t, memberDir)
+				mustWrite(t, filepath.Join(memberDir, "pyproject.toml"), "[project]\nname=\"seongju-"+member.name+"\"\nversion=\"0.1.0\"\n")
+			}
+			mustWrite(t, filepath.Join(repo, "pyproject.toml"), "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n")
+			mustWrite(t, filepath.Join(repo, "uv.lock"), "version=1\n")
+			manifest := "services:\n  - name: seongju-core\n    kind: package\n    archetype: python\n    path: packages/core\n" + owner + "  - name: seongju-tools\n    kind: package\n    archetype: python\n    path: packages/tools\n" + owner
+			mustWrite(t, filepath.Join(repo, "services.yaml"), manifest)
+			text, err := runDoctorCapturingOutput(t)
+			if err != nil {
+				t.Fatalf("Doctor should ignore owner metadata and complete Python readiness: %v\n%s", err, text)
+			}
+			if !strings.Contains(text, "Summary: 0 error(s), 0 warning(s)") || strings.Contains(text, "owner") {
+				t.Errorf("Doctor validated owner metadata:\n%s", text)
+			}
+			calls, readErr := os.ReadFile(log)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if got := strings.Count(string(calls), "uv|"); got != 11 {
+				t.Errorf("declared Python checks did not continue through shared setup and both members (got %d uv calls):\n%s", got, calls)
+			}
+			if !strings.Contains(string(calls), "kubectl|") || !strings.Contains(string(calls), "git|") {
+				t.Errorf("independent Doctor checks missing:\n%s", calls)
+			}
+		})
+	}
+}

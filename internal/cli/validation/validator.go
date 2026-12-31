@@ -185,6 +185,27 @@ func serviceLabel(index int, svc manifestService) string {
 
 // ValidateServicesManifest validates services.yaml policy and manifest contract for G1.
 func ValidateServicesManifest(path string) (Report, error) {
+	return validateServicesManifest(path, false)
+}
+
+// ValidateServicesManifestForDoctor applies the shared manifest policy except
+// for service ownership metadata, which Doctor does not consume.
+func ValidateServicesManifestForDoctor(path string) (Report, error) {
+	return validateServicesManifest(path, true)
+}
+
+// DecodeServicesManifestForDoctor removes ownership metadata before decoding
+// Doctor's runtime config. Decoding from the YAML node preserves anchor links.
+func DecodeServicesManifestForDoctor(data []byte, target any) error {
+	root, err := parseYAML(data)
+	if err != nil {
+		return err
+	}
+	stripServiceOwners(root)
+	return root.Decode(target)
+}
+
+func validateServicesManifest(path string, ignoreOwner bool) (Report, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Report{}, fmt.Errorf("read manifest: %w", err)
@@ -206,8 +227,11 @@ func ValidateServicesManifest(path string) (Report, error) {
 		return report, nil
 	}
 
+	if ignoreOwner {
+		stripServiceOwners(root)
+	}
 	var manifest manifest
-	if err := yaml.Unmarshal(data, &manifest); err != nil {
+	if err := root.Decode(&manifest); err != nil {
 		report := Report{}
 		line := extractYAMLParseLine(err)
 		report.add(Diagnostic{
@@ -225,12 +249,36 @@ func ValidateServicesManifest(path string) (Report, error) {
 	repoRoot := filepath.Dir(path)
 	report := Report{}
 	servicesInfo := validateSchema(root, &report)
-	validateRequiredFields(manifest.Services, servicesInfo, &report)
+	validateRequiredFields(manifest.Services, servicesInfo, &report, !ignoreOwner)
 	validatePathRules(repoRoot, manifest.Services, servicesInfo, &report)
 	validateGraphRules(manifest.Services, manifest.Local, servicesInfo, &report)
 	validateDeployRules(manifest.Services, servicesInfo, &report)
 	report.sort()
 	return report, nil
+}
+
+func stripServiceOwners(root *yaml.Node) {
+	if root == nil || root.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "services" || root.Content[i+1].Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, service := range root.Content[i+1].Content {
+			if service.Kind != yaml.MappingNode {
+				continue
+			}
+			filtered := service.Content[:0]
+			for j := 0; j+1 < len(service.Content); j += 2 {
+				if service.Content[j].Value != "owner" {
+					filtered = append(filtered, service.Content[j], service.Content[j+1])
+				}
+			}
+			service.Content = filtered
+		}
+		return
+	}
 }
 
 // ValidateSelectedDeploy applies the existing schema and deploy rules to one

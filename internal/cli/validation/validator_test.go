@@ -141,6 +141,38 @@ anotherTop: bad
 	}
 }
 
+func TestDoctorManifestValidationIgnoresOwnerButSharedValidationRequiresIt(t *testing.T) {
+	repo := t.TempDir()
+	mustMkdirAll(t, filepath.Join(repo, "apps", "svc"))
+	mustWrite(t, filepath.Join(repo, "apps", "svc", "go.mod"), "module example/svc\n")
+	path := filepath.Join(repo, "services.yaml")
+	mustWrite(t, path, "services:\n  - name: svc\n    path: apps/svc\n    kind: service\n    archetype: go\n")
+	sharedReport, sharedErr := ValidateServicesManifest(path)
+	if sharedErr != nil || !containsCode(sharedReport, "schema.required") {
+		t.Fatalf("shared validation stopped requiring owner: report=%+v err=%v", sharedReport, sharedErr)
+	}
+	doctorReport, doctorErr := ValidateServicesManifestForDoctor(path)
+	if doctorErr != nil || doctorReport.HasErrors() {
+		t.Fatalf("Doctor validation did not ignore owner: report=%+v err=%v", doctorReport, doctorErr)
+	}
+}
+
+func TestDecodeServicesManifestForDoctorPreservesAliasesToOwnerAnchors(t *testing.T) {
+	data := []byte("services:\n  - name: svc\n    path: apps/svc\n    kind: service\n    archetype: go\n    owner: &team platform\n    description: *team\n")
+	var decoded struct {
+		Services []struct {
+			Owner       string `yaml:"owner"`
+			Description string `yaml:"description"`
+		} `yaml:"services"`
+	}
+	if err := DecodeServicesManifestForDoctor(data, &decoded); err != nil {
+		t.Fatalf("decode Doctor manifest: %v", err)
+	}
+	if len(decoded.Services) != 1 || decoded.Services[0].Owner != "" || decoded.Services[0].Description != "platform" {
+		t.Fatalf("Doctor decode = %+v; expected owner omitted and alias preserved", decoded.Services)
+	}
+}
+
 func TestValidateServicesManifestNestedUnknownKeys(t *testing.T) {
 	repo := t.TempDir()
 	mustMkdirAll(t, filepath.Join(repo, "apps", "svc"))

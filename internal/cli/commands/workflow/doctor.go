@@ -198,8 +198,15 @@ func loadDoctorConfig(path string) (*core.Config, bool, error) {
 	if !info.Mode().IsRegular() {
 		return nil, true, fmt.Errorf("read %s: not a regular file", path)
 	}
-	cfg, err := core.LoadConfig()
-	return cfg, true, err
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, true, fmt.Errorf("read %s: %w", path, err)
+	}
+	var cfg core.Config
+	if err := validation.DecodeServicesManifestForDoctor(data, &cfg); err != nil {
+		return nil, true, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return &cfg, true, nil
 }
 
 func declaredDoctorFamilies(cfg *core.Config) (goRequired, nodeRequired, pythonRequired bool) {
@@ -808,7 +815,7 @@ export default defineConfig({
 func validateManifestForDoctor(path string, out io.Writer) error {
 	mode := output.DetectMode(out)
 	fmt.Fprintln(out, output.ApplyStyle(mode, output.StyleInfo, "🧭 Validating manifest policy..."))
-	report, err := validation.ValidateServicesManifest(path)
+	report, err := validation.ValidateServicesManifestForDoctor(path)
 	if err != nil {
 		return err
 	}

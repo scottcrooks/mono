@@ -286,7 +286,7 @@ func validateDeployNestedKeys(deployNode *yaml.Node, path string, report *Report
 	}
 }
 
-func validateRequiredFields(services []manifestService, info map[int]serviceNodeInfo, report *Report) {
+func validateRequiredFields(services []manifestService, info map[int]serviceNodeInfo, report *Report, requireOwner bool) {
 	for i, svc := range services {
 		prefix := fmt.Sprintf("services[%d]", i)
 		label := serviceLabel(i, svc)
@@ -307,7 +307,7 @@ func validateRequiredFields(services []manifestService, info map[int]serviceNode
 		if !isFilled(svc.Archetype) && !isFilled(svc.Runtime) {
 			addMissingFieldDiagnostic(report, prefix+".archetype", "archetype/runtime", requiredFieldPos(nodeInfo, "archetype"))
 		}
-		if !isFilled(svc.Owner) {
+		if requireOwner && !isFilled(svc.Owner) {
 			ownerPos := requiredFieldPos(nodeInfo, "owner")
 			report.add(Diagnostic{
 				Severity: SeverityError,
